@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 
@@ -17,7 +18,7 @@ type PaymentService interface {
 	InitiatePayment(ctx context.Context, userID, orderID domain.ID, method domain.PaymentMethod, customerPhone string) (domain.InitiateResult, error)
 	GetPaymentStatus(ctx context.Context, userID, orderID domain.ID) (*domain.Payment, error)
 	ListOrphanedPayments(ctx context.Context, limit int) ([]*domain.Payment, error)
-	ProcessWebhook(ctx context.Context, rawBody []byte, headers map[string]string) error
+	ProcessWebhook(ctx context.Context, provider string, rawBody []byte, headers map[string]string) error
 }
 
 type PaymentHandler struct {
@@ -49,6 +50,7 @@ func (h *PaymentHandler) InitiatePayment(w http.ResponseWriter, r *http.Request)
 
 	res, err := h.svc.InitiatePayment(r.Context(), u.UserID, orderID, domain.PaymentMethod(req.Method), req.Phone)
 	if err != nil {
+		slog.Error("initiate payment", "order_id", orderID.String(), "error", err)
 		dto.WriteError(w, err)
 		return
 	}
@@ -121,7 +123,17 @@ func (h *PaymentHandler) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := h.svc.ProcessWebhook(r.Context(), body, headers); err != nil {
+	provider := chi.URLParam(r, "provider")
+	if provider == "" {
+		provider = "mock"
+	}
+	// Daraja authenticates the callback with a secret path segment rather than
+	// a signature. Promote it to a header so the adapter sees one shape.
+	if token := chi.URLParam(r, "token"); token != "" {
+		headers["x-daraja-callback-token"] = token
+	}
+
+	if err := h.svc.ProcessWebhook(r.Context(), provider, body, headers); err != nil {
 		dto.WriteError(w, err)
 		return
 	}

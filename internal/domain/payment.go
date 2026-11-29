@@ -10,7 +10,57 @@ var (
 	ErrInvalidPaymentStatus = errors.New("domain: invalid payment status transition")
 	ErrPaymentAlreadyOpen   = errors.New("domain: an open payment already exists for this order")
 	ErrAmountMismatch       = errors.New("domain: payment amount does not match order total")
+
+	ErrRefundExceedsPayment      = errors.New("domain: refund exceeds the captured amount")
+	ErrRefundNotAllowed          = errors.New("domain: order is not refundable")
+	ErrRefundNotFound            = errors.New("domain: refund not found")
+	ErrProviderRefundUnsupported = errors.New("domain: payment provider does not support refunds")
+	ErrInvalidWebhookSignature   = errors.New("domain: invalid webhook signature")
+	ErrWebhookIPNotAllowed       = errors.New("domain: webhook source IP is not allowed")
 )
+
+// ProviderError classifies an adapter failure. Callers use Retryable to decide
+// whether to leave a payment INITIATED (so a later reconciliation can recover
+// it) or to mark it FAILED. Unknown errors are treated as retryable by the
+// payment service because a timeout may hide a successful charge.
+type ProviderError struct {
+	Provider  string
+	Op        string
+	Retryable bool
+	Err       error
+}
+
+func NewProviderError(provider, op string, retryable bool, err error) *ProviderError {
+	return &ProviderError{Provider: provider, Op: op, Retryable: retryable, Err: err}
+}
+
+func (e *ProviderError) Error() string {
+	if e == nil {
+		return "payment provider error"
+	}
+	if e.Err == nil {
+		return e.Provider + ": " + e.Op
+	}
+	return e.Provider + ": " + e.Op + ": " + e.Err.Error()
+}
+
+func (e *ProviderError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// IsRetryable reports whether err is a provider failure that may succeed if
+// retried. Non-ProviderError values return false so callers must make an
+// explicit conservative choice.
+func IsRetryable(err error) bool {
+	var pe *ProviderError
+	if errors.As(err, &pe) {
+		return pe.Retryable
+	}
+	return false
+}
 
 type PaymentStatus string
 
@@ -123,6 +173,20 @@ func (p *Payment) MarkExpired(at time.Time) error {
 func (p *Payment) MarkOrphaned(reason string, at time.Time) error {
 	p.status = PaymentOrphaned
 	p.failureReason = reason
+	p.updatedAt = at
+	return nil
+}
+
+// MarkRefunded moves a captured payment to REFUNDED. It is idempotent so a
+// concurrent full-refund completion cannot fail on an already-refunded row.
+func (p *Payment) MarkRefunded(at time.Time) error {
+	if p.status == PaymentRefunded {
+		return nil
+	}
+	if p.status != PaymentSucceeded {
+		return ErrInvalidPaymentStatus
+	}
+	p.status = PaymentRefunded
 	p.updatedAt = at
 	return nil
 }

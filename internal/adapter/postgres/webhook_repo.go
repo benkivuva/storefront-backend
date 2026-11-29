@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -39,12 +40,16 @@ func (r *WebhookRepo) ProcessWebhookTx(ctx context.Context, webhook domain.Webho
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	rawJSON := webhook.RawBody
+	if !json.Valid(rawJSON) {
+		rawJSON = []byte("{}")
+	}
 	_, err = tx.Exec(ctx, `
 INSERT INTO payment_webhook_events (
-id, provider, provider_event_id, signature_valid, raw_body, received_at
-) VALUES ($1, $2, $3, $4, $5, $6)`,
+id, provider, provider_event_id, signature_valid, raw_body, raw_body_text, received_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
 		toUUID(webhook.ID), webhook.Provider, webhook.ProviderEventID,
-		webhook.SignatureValid, webhook.RawBody, webhook.ReceivedAt)
+		webhook.SignatureValid, rawJSON, string(webhook.RawBody), webhook.ReceivedAt)
 
 	if err != nil {
 		var pgErr *pgconn.PgError
@@ -59,8 +64,8 @@ id, provider, provider_event_id, signature_valid, raw_body, received_at
 UPDATE payments SET 
 status = $2, provider_ref = $3, provider_txn_id = $4, failure_reason = $5, updated_at = $6
 WHERE id = $1`,
-			toUUID(payment.ID()), string(payment.Status()), payment.ProviderRef(),
-			payment.ProviderTxnID(), payment.FailureReason(), payment.UpdatedAt())
+			toUUID(payment.ID()), string(payment.Status()), nullString(payment.ProviderRef()),
+			nullString(payment.ProviderTxnID()), nullString(payment.FailureReason()), payment.UpdatedAt())
 		if err != nil {
 			return fmt.Errorf("update payment: %w", err)
 		}

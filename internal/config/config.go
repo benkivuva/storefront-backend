@@ -68,9 +68,34 @@ type Config struct {
 	LockoutRecordTTL time.Duration `env:"LOCKOUT_RECORD_TTL" envDefault:"24h"`
 
 	// PaymentProvider selects the adapter from the provider registry.
-	// PaymentMode is "sandbox" or "live"; live refuses to start with the mock.
+	// PaymentMode is the default mode for every provider; per-provider modes
+	// override it. "auto" registers every provider whose credentials are set.
 	PaymentProvider string `env:"PAYMENT_PROVIDER" envDefault:"mock"`
 	PaymentMode     string `env:"PAYMENT_MODE"     envDefault:"sandbox"`
+
+	PaystackMode        string `env:"PAYSTACK_MODE"`
+	PaystackSecretKey   string `env:"PAYSTACK_SECRET_KEY"`
+	PaystackPublicKey   string `env:"PAYSTACK_PUBLIC_KEY"`
+	PaystackBaseURL     string `env:"PAYSTACK_BASE_URL"     envDefault:"https://api.paystack.co"`
+	PaystackCallbackURL string `env:"PAYSTACK_CALLBACK_URL"`
+
+	DarajaMode               string   `env:"DARAJA_MODE"`
+	DarajaConsumerKey        string   `env:"DARAJA_CONSUMER_KEY"`
+	DarajaConsumerSecret     string   `env:"DARAJA_CONSUMER_SECRET"`
+	DarajaShortcode          string   `env:"DARAJA_SHORTCODE"`
+	DarajaPasskey            string   `env:"DARAJA_PASSKEY"`
+	DarajaBaseURL            string   `env:"DARAJA_BASE_URL" envDefault:"https://sandbox.safaricom.co.ke"`
+	DarajaCallbackBaseURL    string   `env:"DARAJA_CALLBACK_BASE_URL"`
+	DarajaCallbackPathToken  string   `env:"DARAJA_CALLBACK_PATH_TOKEN"`
+	DarajaAllowedIPs         []string `env:"DARAJA_ALLOWED_IPS" envSeparator:","`
+	DarajaInitiatorName      string   `env:"DARAJA_INITIATOR_NAME"`
+	DarajaSecurityCredential string   `env:"DARAJA_SECURITY_CREDENTIAL"`
+
+	ReconcileAfter    time.Duration `env:"RECONCILE_AFTER"    envDefault:"10m"`
+	ReconcileBatch    int           `env:"RECONCILE_BATCH"    envDefault:"100"`
+	ReconcileInterval time.Duration `env:"RECONCILE_INTERVAL" envDefault:"5m"`
+	OrphanAutoRefund  bool          `env:"ORPHAN_AUTO_REFUND" envDefault:"false"`
+	RefundMaxAge      time.Duration `env:"REFUND_MAX_AGE"     envDefault:"4320h"`
 }
 
 func Load() (*Config, error) {
@@ -101,6 +126,98 @@ func Load() (*Config, error) {
 func (c *Config) IsProduction() bool { return c.Env == EnvProduction }
 func (c *Config) IsStaging() bool    { return c.Env == EnvStaging }
 func (c *Config) IsLocal() bool      { return c.Env == EnvLocal }
+
+// EffectivePaymentMode resolves the per-provider mode, falling back to the
+// global PAYMENT_MODE. Providers accept "mock", "sandbox", or "live".
+func (c *Config) EffectivePaymentMode(provider string) string {
+	switch provider {
+	case "paystack":
+		if c.PaystackMode != "" {
+			return c.PaystackMode
+		}
+	case "mpesa_daraja", "daraja":
+		if c.DarajaMode != "" {
+			return c.DarajaMode
+		}
+	}
+	return c.PaymentMode
+}
+
+func (c *Config) darajaCredentialsComplete() bool {
+	return c.DarajaConsumerKey != "" &&
+		c.DarajaConsumerSecret != "" &&
+		c.DarajaShortcode != "" &&
+		c.DarajaPasskey != "" &&
+		c.DarajaCallbackPathToken != ""
+}
+
+func (c *Config) validateDaraja() error {
+	mode := c.EffectivePaymentMode("mpesa_daraja")
+	if mode == "mock" {
+		return nil
+	}
+	var missing []string
+	for name, value := range map[string]string{
+		"DARAJA_CONSUMER_KEY":        c.DarajaConsumerKey,
+		"DARAJA_CONSUMER_SECRET":     c.DarajaConsumerSecret,
+		"DARAJA_SHORTCODE":           c.DarajaShortcode,
+		"DARAJA_PASSKEY":             c.DarajaPasskey,
+		"DARAJA_CALLBACK_PATH_TOKEN": c.DarajaCallbackPathToken,
+	} {
+		if value == "" {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("daraja %s mode requires %s", mode, strings.Join(missing, ", "))
+	}
+	if len(c.DarajaCallbackPathToken) < 32 {
+		return fmt.Errorf("DARAJA_CALLBACK_PATH_TOKEN must be at least 32 bytes in %s mode", mode)
+	}
+	if _, err := c.ParseDarajaAllowedIPs(); err != nil {
+		return err
+	}
+	if mode == "live" && len(c.DarajaAllowedIPs) == 0 {
+		return fmt.Errorf("DARAJA_ALLOWED_IPS required in live mode")
+	}
+	return nil
+}
+
+func (c *Config) validateAutoPayments() error {
+	paystackEnabled := c.EffectivePaymentMode("paystack") == "mock" || c.PaystackSecretKey != ""
+	darajaEnabled := c.EffectivePaymentMode("mpesa_daraja") == "mock" || c.darajaCredentialsComplete()
+	if !paystackEnabled && !darajaEnabled {
+		return fmt.Errorf("PAYMENT_PROVIDER=auto requires PAYSTACK_SECRET_KEY or complete Daraja credentials")
+	}
+	if paystackEnabled {
+		mode := c.EffectivePaymentMode("paystack")
+		if mode != "mock" && c.PaystackSecretKey == "" {
+			return fmt.Errorf("PAYSTACK_SECRET_KEY required in %s mode", mode)
+		}
+	}
+	if darajaEnabled && c.EffectivePaymentMode("mpesa_daraja") != "mock" {
+		if err := c.validateDaraja(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Config) ParseDarajaAllowedIPs() ([]netip.Prefix, error) {
+	out := make([]netip.Prefix, 0, len(c.DarajaAllowedIPs))
+	for _, s := range c.DarajaAllowedIPs {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			return nil, fmt.Errorf("DARAJA_ALLOWED_IPS %q: %w", s, err)
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
 
 // CookieSecure is true in staging and production only. Secure cookies
 // require HTTPS, which isn't available in local dev.
@@ -166,13 +283,57 @@ func (c *Config) validate() error {
 	if _, err := c.ParseTrustedProxies(); err != nil {
 		return err
 	}
-	switch c.PaymentMode {
-	case "sandbox", "live":
+	switch c.PaymentProvider {
+	case "auto", "mock", "paystack", "mpesa_daraja", "daraja":
 	default:
-		return fmt.Errorf("PAYMENT_MODE must be sandbox|live, got %q", c.PaymentMode)
+		return fmt.Errorf("PAYMENT_PROVIDER must be auto|mock|paystack|mpesa_daraja, got %q", c.PaymentProvider)
+	}
+	for name, mode := range map[string]string{
+		"PAYMENT_MODE":  c.PaymentMode,
+		"PAYSTACK_MODE": c.PaystackMode,
+		"DARAJA_MODE":   c.DarajaMode,
+	} {
+		if mode == "" {
+			continue
+		}
+		switch mode {
+		case "mock", "sandbox", "live":
+		default:
+			return fmt.Errorf("%s must be mock|sandbox|live, got %q", name, mode)
+		}
 	}
 	if c.PaymentMode == "live" && c.PaymentProvider == "mock" {
 		return fmt.Errorf("PAYMENT_MODE=live cannot use the mock provider")
+	}
+	if c.PaymentProvider == "paystack" {
+		if c.EffectivePaymentMode("paystack") == "live" && c.PaystackSecretKey == "" {
+			return fmt.Errorf("PAYSTACK_SECRET_KEY required in live mode")
+		}
+		if c.EffectivePaymentMode("paystack") == "sandbox" && c.PaystackSecretKey == "" {
+			return fmt.Errorf("PAYSTACK_SECRET_KEY required in sandbox mode")
+		}
+	}
+	if c.PaymentProvider == "mpesa_daraja" || c.PaymentProvider == "daraja" {
+		if err := c.validateDaraja(); err != nil {
+			return err
+		}
+	}
+	if c.PaymentProvider == "auto" {
+		if err := c.validateAutoPayments(); err != nil {
+			return err
+		}
+	}
+	if c.ReconcileAfter <= 0 {
+		return fmt.Errorf("RECONCILE_AFTER must be positive")
+	}
+	if c.ReconcileBatch <= 0 {
+		return fmt.Errorf("RECONCILE_BATCH must be positive")
+	}
+	if c.ReconcileInterval <= 0 {
+		return fmt.Errorf("RECONCILE_INTERVAL must be positive")
+	}
+	if c.RefundMaxAge < 0 {
+		return fmt.Errorf("REFUND_MAX_AGE must be non-negative")
 	}
 	if c.IsStaging() || c.IsProduction() {
 		if c.DatabaseURL == "" {

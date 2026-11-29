@@ -45,7 +45,7 @@ func (s Status) CanTransitionTo(next Status) bool {
 	case StatusFulfilling:
 		return next == StatusShipped || next == StatusRefundPending
 	case StatusShipped:
-		return next == StatusDelivered
+		return next == StatusDelivered || next == StatusRefundPending
 	case StatusDelivered:
 		return next == StatusRefundPending
 	case StatusRefundPending:

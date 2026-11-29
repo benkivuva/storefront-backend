@@ -18,28 +18,31 @@ import (
 
 const (
 	authBodyLimit    = 64 << 10
+	webhookBodyLimit = 64 << 10
 	defaultBodyLimit = 1 << 20
 )
 
 type RouterConfig struct {
-	AuthHandler     *handlers.AuthHandler
-	MeHandler       *handlers.MeHandler
-	CatalogHandler  *handlers.CatalogHandler
-	CartHandler     *handlers.CartHandler
-	CheckoutHandler *handlers.CheckoutHandler
-	OrderHandler    *handlers.OrderHandler
-	PaymentHandler  *handlers.PaymentHandler
-	JWTVerifier     middleware.TokenVerifier
-	IdempotencyRepo domain.IdempotencyRepository
-	AuthLimiter     middleware.RateLimiter
-	AuthFallback    middleware.RateLimiter
-	GlobalLimiter   middleware.RateLimiter
-	GlobalFallback  middleware.RateLimiter
-	TrustedProxies  []netip.Prefix
-	AllowedOrigins  []string
-	AuthCapacity    int
-	GlobalCapacity  int
-	Prod            bool
+	AuthHandler      *handlers.AuthHandler
+	MeHandler        *handlers.MeHandler
+	CatalogHandler   *handlers.CatalogHandler
+	CartHandler      *handlers.CartHandler
+	CheckoutHandler  *handlers.CheckoutHandler
+	OrderHandler     *handlers.OrderHandler
+	PaymentHandler   *handlers.PaymentHandler
+	RefundHandler    *handlers.RefundHandler
+	ReconcileHandler *handlers.ReconciliationHandler
+	JWTVerifier      middleware.TokenVerifier
+	IdempotencyRepo  domain.IdempotencyRepository
+	AuthLimiter      middleware.RateLimiter
+	AuthFallback     middleware.RateLimiter
+	GlobalLimiter    middleware.RateLimiter
+	GlobalFallback   middleware.RateLimiter
+	TrustedProxies   []netip.Prefix
+	AllowedOrigins   []string
+	AuthCapacity     int
+	GlobalCapacity   int
+	Prod             bool
 }
 
 func NewPublicRouter(cfg RouterConfig) chi.Router {
@@ -136,12 +139,14 @@ func NewPublicRouter(cfg RouterConfig) chi.Router {
 		r.Get("/{id}", cfg.OrderHandler.GetOrder)
 		r.Post("/{id}/cancel", cfg.OrderHandler.CancelOrder)
 		r.Get("/{id}/payments/status", cfg.PaymentHandler.GetStatus)
+		r.Get("/{id}/refunds", cfg.RefundHandler.ListMine)
 
 		r.With(middleware.Idempotency(cfg.IdempotencyRepo)).
 			Post("/{id}/payments", cfg.PaymentHandler.InitiatePayment)
 	})
 
 	r.Route("/api/v1/webhooks", func(r chi.Router) {
+		r.Use(middleware.BodyLimit(webhookBodyLimit))
 		r.Use(middleware.RateLimit(middleware.RateLimitConfig{
 			Limiter:  cfg.GlobalLimiter,
 			Fallback: cfg.GlobalFallback,
@@ -149,7 +154,13 @@ func NewPublicRouter(cfg RouterConfig) chi.Router {
 			Capacity: cfg.GlobalCapacity,
 			Key:      middleware.IPKey(cfg.TrustedProxies),
 		}))
+		// /mock is a deprecated alias kept for one release. It behaves
+		// exactly like /paystack but names the mock adapter explicitly.
 		r.Post("/mock", cfg.PaymentHandler.HandleWebhook)
+		r.Post("/{provider}", cfg.PaymentHandler.HandleWebhook)
+		r.Post("/daraja/{token}/stk", cfg.PaymentHandler.HandleWebhook)
+		r.Post("/daraja/{token}/reversal-result", cfg.PaymentHandler.HandleWebhook)
+		r.Post("/daraja/{token}/reversal-timeout", cfg.PaymentHandler.HandleWebhook)
 	})
 
 	r.Route("/api/v1/products", func(r chi.Router) {
@@ -194,6 +205,11 @@ func NewPublicRouter(cfg RouterConfig) chi.Router {
 			r.Get("/low-stock", cfg.CatalogHandler.ListLowStock)
 		})
 		r.Get("/payments/orphaned", cfg.PaymentHandler.ListOrphaned)
+		r.Route("/orders/{id}/refunds", func(r chi.Router) {
+			r.Get("/", cfg.RefundHandler.ListByOrder)
+			r.With(middleware.Idempotency(cfg.IdempotencyRepo)).Post("/", cfg.RefundHandler.Create)
+		})
+		r.Get("/reconciliation/runs", cfg.ReconcileHandler.ListRuns)
 	})
 
 	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {

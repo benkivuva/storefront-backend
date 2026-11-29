@@ -14,8 +14,9 @@ type ReadinessCheck func() error
 // shutdown path calls MarkNotReady so /readyz starts returning 503 before
 // in-flight traffic drains.
 type Ready struct {
-	ready  atomic.Bool
-	checks []ReadinessCheck
+	ready   atomic.Bool
+	checks  []ReadinessCheck
+	details func() map[string]any
 }
 
 func NewReady(checks ...ReadinessCheck) *Ready {
@@ -23,6 +24,11 @@ func NewReady(checks ...ReadinessCheck) *Ready {
 	r.ready.Store(true)
 	return r
 }
+
+// SetDetails attaches non-sensitive operational context (for example each
+// payment provider's active mode) to the readiness response. It is exposed on
+// the internal router only.
+func (r *Ready) SetDetails(fn func() map[string]any) { r.details = fn }
 
 func (r *Ready) MarkNotReady() { r.ready.Store(false) }
 
@@ -42,10 +48,16 @@ func (r *Ready) Handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		if reason != "" {
 			w.WriteHeader(http.StatusServiceUnavailable)
-			_ = json.NewEncoder(w).Encode(map[string]string{"status": "not ready", "reason": reason})
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "not ready", "reason": reason})
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ready"})
+		body := map[string]any{"status": "ready"}
+		if r.details != nil {
+			for k, v := range r.details() {
+				body[k] = v
+			}
+		}
+		_ = json.NewEncoder(w).Encode(body)
 	})
 }
 

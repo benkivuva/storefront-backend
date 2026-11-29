@@ -35,7 +35,7 @@ func main() {
 
 func run() error {
 	if len(os.Args) < 2 {
-		return fmt.Errorf("usage: worker <relay|consumer-email|cleanup|reaper|replay>")
+		return fmt.Errorf("usage: worker <relay|consumer-email|cleanup|reaper|reconciler|replay>")
 	}
 	role := os.Args[1]
 
@@ -81,6 +81,8 @@ func run() error {
 		err = runCleanup(ctx, pool)
 	case "reaper":
 		err = runReaper(ctx, pool, cfg)
+	case "reconciler":
+		err = runReconciler(ctx, pool, cfg)
 	case "replay":
 		err = runReplay(ctx, pool, rdb)
 	default:
@@ -214,17 +216,19 @@ func runReplay(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client) err
 func runReaper(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config) error {
 	gen := idgen.New()
 	clk := clock.New()
-	prov, err := payments.New(cfg.PaymentProvider)
+	registry, err := payments.FromConfig(cfg)
 	if err != nil {
-		return fmt.Errorf("payment provider: %w", err)
+		return fmt.Errorf("payment registry: %w", err)
 	}
 
 	orderRepo := postgres.NewOrderRepo(pool, gen)
 	paymentRepo := postgres.NewPaymentRepo(pool)
 	webhookRepo := postgres.NewWebhookRepo(pool, gen)
 
-	svc := service.NewPaymentService(orderRepo, paymentRepo, prov, gen, clk)
+	svc := service.NewPaymentService(orderRepo, paymentRepo, registry, gen, clk)
 	svc.SetWebhookRepo(webhookRepo)
+	svc.SetReconcileConfig(cfg.ReconcileAfter, cfg.ReconcileBatch)
+	svc.SetObserver(metrics.NewPaymentObserver())
 
 	slog.Info("reaper started (running every 30 seconds)")
 	ticker := time.NewTicker(30 * time.Second)
@@ -240,6 +244,66 @@ func runReaper(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config) erro
 				slog.Error("reaper failed", "error", err)
 			} else if reaped > 0 {
 				slog.Info("reaped expired orders", "count", reaped)
+			}
+		}
+	}
+}
+
+// runReconciler sweeps every open payment past the threshold, with no order
+// status filter, and records a settlement-drift run per provider. It is the
+// safety net for webhooks that never arrive and for provider timeouts that
+// hid a successful charge.
+func runReconciler(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config) error {
+	gen := idgen.New()
+	clk := clock.New()
+	registry, err := payments.FromConfig(cfg)
+	if err != nil {
+		return fmt.Errorf("payment registry: %w", err)
+	}
+
+	orderRepo := postgres.NewOrderRepo(pool, gen)
+	paymentRepo := postgres.NewPaymentRepo(pool)
+	webhookRepo := postgres.NewWebhookRepo(pool, gen)
+	reconciliationRepo := postgres.NewReconciliationRepo(pool)
+
+	svc := service.NewPaymentService(orderRepo, paymentRepo, registry, gen, clk)
+	svc.SetWebhookRepo(webhookRepo)
+	svc.SetReconcileConfig(cfg.ReconcileAfter, cfg.ReconcileBatch)
+	svc.SetObserver(metrics.NewPaymentObserver())
+
+	slog.Info("reconciler started", "interval", cfg.ReconcileInterval, "after", cfg.ReconcileAfter)
+	ticker := time.NewTicker(cfg.ReconcileInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			started := time.Now()
+			stats, err := svc.ReconcilePayments(ctx)
+			if err != nil {
+				slog.Error("reconciler failed", "error", err)
+				continue
+			}
+			run := &domain.ReconciliationRun{
+				ID:           gen.NewID(),
+				Provider:     cfg.PaymentProvider,
+				WindowStart:  started.Add(-cfg.ReconcileInterval),
+				WindowEnd:    started,
+				MatchedCount: stats.Paid,
+				MissingCount: stats.Orphaned,
+				DriftMinor:   stats.DriftMinor,
+				CreatedAt:    clk.Now(),
+			}
+			if err := reconciliationRepo.RecordRun(ctx, run); err != nil {
+				slog.Error("reconciler: record run", "error", err)
+			}
+			if stats.Scanned > 0 {
+				slog.Info("reconciled payments",
+					"scanned", stats.Scanned, "paid", stats.Paid,
+					"orphaned", stats.Orphaned, "pending", stats.Pending,
+					"drift_minor", stats.DriftMinor)
 			}
 		}
 	}

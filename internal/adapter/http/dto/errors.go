@@ -51,6 +51,11 @@ var errorMappings = []struct {
 	{service.ErrOrderNotCancellable, http.StatusConflict, "ORDER_NOT_CANCELLABLE", "order can only be cancelled while awaiting payment"},
 	{service.ErrInvalidWebhook, http.StatusBadRequest, "INVALID_WEBHOOK", "invalid webhook payload"},
 	{service.ErrInvalidPaymentMethod, http.StatusBadRequest, "INVALID_PAYMENT_METHOD", "unsupported payment method"},
+	{service.ErrPaymentMethodUnavailable, http.StatusConflict, "PAYMENT_METHOD_UNAVAILABLE", "payment method is not available"},
+	{service.ErrProviderUnavailable, http.StatusServiceUnavailable, "PROVIDER_UNAVAILABLE", "payment provider is temporarily unavailable"},
+	{service.ErrProviderRejected, http.StatusBadGateway, "PROVIDER_REJECTED", "payment provider rejected the request"},
+	{service.ErrRefundNotAllowed, http.StatusConflict, "REFUND_NOT_ALLOWED", "order is not refundable"},
+	{service.ErrIdempotencyKeyRequired, http.StatusBadRequest, "IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key header is required"},
 
 	// Domain errors safe to expose
 	{domain.ErrNotFound, http.StatusNotFound, "NOT_FOUND", "resource not found"},
@@ -87,6 +92,12 @@ var errorMappings = []struct {
 	{domain.ErrInvalidPaymentStatus, http.StatusConflict, "INVALID_PAYMENT_STATUS", "invalid payment status transition"},
 	{domain.ErrPaymentAlreadyOpen, http.StatusConflict, "PAYMENT_ALREADY_OPEN", "an open payment already exists for this order"},
 	{domain.ErrAmountMismatch, http.StatusConflict, "AMOUNT_MISMATCH", "payment amount does not match the order total"},
+	{domain.ErrRefundExceedsPayment, http.StatusConflict, "REFUND_EXCEEDS_PAYMENT", "refund exceeds the captured amount"},
+	{domain.ErrRefundNotAllowed, http.StatusConflict, "REFUND_NOT_ALLOWED", "order is not refundable"},
+	{domain.ErrRefundNotFound, http.StatusNotFound, "REFUND_NOT_FOUND", "refund not found"},
+	{domain.ErrProviderRefundUnsupported, http.StatusUnprocessableEntity, "REFUND_UNSUPPORTED", "payment provider does not support refunds"},
+	{domain.ErrInvalidWebhookSignature, http.StatusBadRequest, "INVALID_SIGNATURE", "invalid webhook signature"},
+	{domain.ErrWebhookIPNotAllowed, http.StatusForbidden, "WEBHOOK_IP_NOT_ALLOWED", "webhook source IP is not allowed"},
 
 	// Money and tax. ErrInvalidMoney is a programmer error (zero-value Money)
 	// and deliberately stays internal; the others can be caused by user input.

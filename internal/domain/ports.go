@@ -213,6 +213,10 @@ type InitiateRequest struct {
 	Email         string
 	Reference     string
 	CallbackURL   string
+	// Simulate is honoured only by the mock adapter. Real providers ignore it.
+	// It lets the contract suite exercise provider failure modes without a
+	// network or credentials.
+	Simulate string
 }
 
 type NextAction struct {
@@ -237,12 +241,19 @@ type WebhookEvent struct {
 	FailureReason   string
 	RawPayload      []byte
 	SignatureValid  bool
+	// Ignored marks a verified event whose type we do not act on. The webhook
+	// inbox still records it and the endpoint returns 200 so the provider
+	// stops retrying.
+	Ignored bool
 }
 
 type RefundRequest struct {
-	PaymentID   ID
-	AmountMinor int64
-	Reason      string
+	PaymentID     ID
+	AmountMinor   int64
+	Currency      string
+	ProviderRef   string
+	ProviderTxnID string
+	Reason        string
 }
 
 type RefundResult struct {
@@ -258,13 +269,65 @@ type PaymentProvider interface {
 	Refund(ctx context.Context, req RefundRequest) (RefundResult, error)
 }
 
+// PaymentProviderResolver selects a provider by payment method or by the
+// provider name recorded on a payment/webhook. It is implemented by the
+// adapter registry and keeps call sites free of provider-name branching.
+type PaymentProviderResolver interface {
+	ForMethod(method PaymentMethod) (PaymentProvider, error)
+	ForWebhook(provider string) (PaymentProvider, error)
+	ForName(provider string) (PaymentProvider, error)
+}
+
 type PaymentRepository interface {
 	Create(ctx context.Context, p *Payment) error
 	GetByID(ctx context.Context, id ID) (*Payment, error)
 	GetByProviderRef(ctx context.Context, provider, ref string) (*Payment, error)
 	GetLatestByOrderID(ctx context.Context, orderID ID) (*Payment, error)
+	GetLatestSucceededByOrderID(ctx context.Context, orderID ID) (*Payment, error)
 	ListByStatus(ctx context.Context, status PaymentStatus, limit int) ([]*Payment, error)
+	ListStaleOpen(ctx context.Context, before time.Time, limit int) ([]*Payment, error)
 	UpdateStatus(ctx context.Context, p *Payment) error
+}
+
+type RefundCompletion struct {
+	Refund      *Refund
+	Payment     *Payment
+	OrderID     ID
+	OrderStatus Status
+	History     []StatusChange
+	Outbox      *OutboxEvent
+}
+
+type RefundRepository interface {
+	// Reserve locks the payment row, verifies that the new refund fits within
+	// the captured amount minus all active refunds, and inserts the refund in
+	// PENDING state. It returns the captured amount and the total reserved
+	// after this refund so the caller can detect a full refund.
+	Reserve(ctx context.Context, r *Refund) (capturedMinor, reservedMinor int64, err error)
+	GetByID(ctx context.Context, id ID) (*Refund, error)
+	GetByIdempotencyKey(ctx context.Context, paymentID ID, key string) (*Refund, error)
+	ListByOrder(ctx context.Context, orderID ID) ([]*Refund, error)
+	ListByPayment(ctx context.Context, paymentID ID) ([]*Refund, error)
+	SumActiveByPayment(ctx context.Context, paymentID ID) (int64, error)
+	Complete(ctx context.Context, c RefundCompletion) error
+	Fail(ctx context.Context, r *Refund, outbox *OutboxEvent) error
+}
+
+type ReconciliationRun struct {
+	ID           ID
+	Provider     string
+	WindowStart  time.Time
+	WindowEnd    time.Time
+	MatchedCount int
+	MissingCount int
+	DriftMinor   int64
+	Details      []byte
+	CreatedAt    time.Time
+}
+
+type ReconciliationRepository interface {
+	RecordRun(ctx context.Context, run *ReconciliationRun) error
+	ListRuns(ctx context.Context, limit int) ([]*ReconciliationRun, error)
 }
 
 type WebhookRecord struct {

@@ -146,12 +146,14 @@ func run() error {
 	idemRepo := postgres.NewIdempotencyRepo(pool)
 	orderRepo := postgres.NewOrderRepo(pool, idgen.New())
 
-	// --- Sprint 6: Payments Wiring ---
+	// --- Sprint 7: Payments Wiring ---
 	paymentRepo := postgres.NewPaymentRepo(pool)
 	webhookRepo := postgres.NewWebhookRepo(pool, idgen.New())
-	paymentProvider, err := payments.New(cfg.PaymentProvider)
+	refundRepo := postgres.NewRefundRepo(pool)
+	reconciliationRepo := postgres.NewReconciliationRepo(pool)
+	paymentRegistry, err := payments.FromConfig(cfg)
 	if err != nil {
-		return fmt.Errorf("payment provider: %w", err)
+		return fmt.Errorf("payment registry: %w", err)
 	}
 	// ---
 
@@ -177,9 +179,15 @@ func run() error {
 	checkoutSvc := service.NewCheckoutService(cartRepo, productRepo, addressRepo, checkoutRepo, gen, clk)
 	orderSvc := service.NewOrderService(orderRepo, clk)
 
-	// --- Sprint 6: Payment Service Wiring ---
-	paymentSvc := service.NewPaymentService(orderRepo, paymentRepo, paymentProvider, gen, clk)
+	// --- Sprint 7: Payment and Refund Service Wiring ---
+	paymentSvc := service.NewPaymentService(orderRepo, paymentRepo, paymentRegistry, gen, clk)
 	paymentSvc.SetWebhookRepo(webhookRepo)
+	paymentSvc.SetUserRepo(userRepo)
+	paymentSvc.SetReconcileConfig(cfg.ReconcileAfter, cfg.ReconcileBatch)
+	paymentSvc.SetObserver(metrics.NewPaymentObserver())
+	refundSvc := service.NewRefundService(orderRepo, paymentRepo, refundRepo, paymentRegistry, gen, clk)
+	refundSvc.SetMaxAge(cfg.RefundMaxAge)
+	refundSvc.SetObserver(metrics.NewPaymentObserver())
 	// ---
 
 	authHandler := handlers.NewAuthHandler(authSvc, trustedProxies, cfg.JWTRefreshTTL, cfg.CookieSecure())
@@ -189,27 +197,39 @@ func run() error {
 	checkoutHandler := handlers.NewCheckoutHandler(checkoutSvc)
 	orderHandler := handlers.NewOrderHandler(orderSvc)
 	paymentHandler := handlers.NewPaymentHandler(paymentSvc)
+	refundHandler := handlers.NewRefundHandler(refundSvc)
+	reconcileHandler := handlers.NewReconciliationHandler(reconciliationRepo)
 
 	ready := httpsrv.NewReady()
+	ready.SetDetails(func() map[string]any {
+		return map[string]any{
+			"payments": map[string]string{
+				"paystack":     cfg.EffectivePaymentMode("paystack"),
+				"mpesa_daraja": cfg.EffectivePaymentMode("mpesa_daraja"),
+			},
+		}
+	})
 	publicRouter := httpsrv.NewPublicRouter(httpsrv.RouterConfig{
-		AuthHandler:     authHandler,
-		MeHandler:       meHandler,
-		CatalogHandler:  catalogHandler,
-		CartHandler:     cartHandler,
-		CheckoutHandler: checkoutHandler,
-		OrderHandler:    orderHandler,
-		PaymentHandler:  paymentHandler,
-		JWTVerifier:     middleware.NewJWTVerifier(ks),
-		IdempotencyRepo: idemRepo,
-		AuthLimiter:     rateLimiterAdapter{inner: authRedisLimiter},
-		AuthFallback:    rateLimiterAdapter{inner: authMemLimiter},
-		GlobalLimiter:   rateLimiterAdapter{inner: globalRedisLimiter},
-		GlobalFallback:  rateLimiterAdapter{inner: globalMemLimiter},
-		TrustedProxies:  trustedProxies,
-		AllowedOrigins:  origins,
-		AuthCapacity:    cfg.RateLimitAuthCapacity,
-		GlobalCapacity:  cfg.RateLimitGlobalCapacity,
-		Prod:            cfg.IsProduction(),
+		AuthHandler:      authHandler,
+		MeHandler:        meHandler,
+		CatalogHandler:   catalogHandler,
+		CartHandler:      cartHandler,
+		CheckoutHandler:  checkoutHandler,
+		OrderHandler:     orderHandler,
+		PaymentHandler:   paymentHandler,
+		RefundHandler:    refundHandler,
+		ReconcileHandler: reconcileHandler,
+		JWTVerifier:      middleware.NewJWTVerifier(ks),
+		IdempotencyRepo:  idemRepo,
+		AuthLimiter:      rateLimiterAdapter{inner: authRedisLimiter},
+		AuthFallback:     rateLimiterAdapter{inner: authMemLimiter},
+		GlobalLimiter:    rateLimiterAdapter{inner: globalRedisLimiter},
+		GlobalFallback:   rateLimiterAdapter{inner: globalMemLimiter},
+		TrustedProxies:   trustedProxies,
+		AllowedOrigins:   origins,
+		AuthCapacity:     cfg.RateLimitAuthCapacity,
+		GlobalCapacity:   cfg.RateLimitGlobalCapacity,
+		Prod:             cfg.IsProduction(),
 	})
 	internalRouter := httpsrv.NewInternalRouter(ready)
 
