@@ -29,7 +29,7 @@ import (
 	httpsrv "github.com/benkivuva/storefront-backend/internal/adapter/http"
 	"github.com/benkivuva/storefront-backend/internal/adapter/http/handlers"
 	"github.com/benkivuva/storefront-backend/internal/adapter/http/middleware"
-	"github.com/benkivuva/storefront-backend/internal/adapter/payments/mock"
+	"github.com/benkivuva/storefront-backend/internal/adapter/payments"
 	"github.com/benkivuva/storefront-backend/internal/adapter/postgres"
 	"github.com/benkivuva/storefront-backend/internal/adapter/postgres/migrate"
 	adapterredis "github.com/benkivuva/storefront-backend/internal/adapter/redis"
@@ -142,6 +142,7 @@ type testServer struct {
 	Pool       *pgxpool.Pool
 	Redis      *goredis.Client
 	PaymentSvc *service.PaymentService
+	RefundSvc  *service.RefundService
 }
 
 type serverOpts struct {
@@ -234,39 +235,50 @@ func newTestServer(t *testing.T, opts serverOpts) *testServer {
 
 	paymentRepo := postgres.NewPaymentRepo(sharedPool)
 	webhookRepo := postgres.NewWebhookRepo(sharedPool, gen)
-	mockProvider := mock.NewProvider()
-	paymentSvc := service.NewPaymentService(orderRepo, paymentRepo, mockProvider, gen, clock.New())
+	refundRepo := postgres.NewRefundRepo(sharedPool)
+	reconciliationRepo := postgres.NewReconciliationRepo(sharedPool)
+	registry, err := payments.NewRegistry(payments.RegistryConfig{Provider: "mock", Mode: "mock"})
+	if err != nil {
+		t.Fatalf("payment registry: %v", err)
+	}
+	paymentSvc := service.NewPaymentService(orderRepo, paymentRepo, registry, gen, clock.New())
 	paymentSvc.SetWebhookRepo(webhookRepo)
+	paymentSvc.SetUserRepo(userRepo)
 	paymentH := handlers.NewPaymentHandler(paymentSvc)
+	refundSvc := service.NewRefundService(orderRepo, paymentRepo, refundRepo, registry, gen, clock.New())
+	refundH := handlers.NewRefundHandler(refundSvc)
+	reconcileH := handlers.NewReconciliationHandler(reconciliationRepo)
 
 	idemRepo := postgres.NewIdempotencyRepo(sharedPool)
 
 	router := httpsrv.NewPublicRouter(httpsrv.RouterConfig{
-		AuthHandler:     authH,
-		MeHandler:       meH,
-		CatalogHandler:  catalogH,
-		CartHandler:     cartH,
-		CheckoutHandler: checkoutH,
-		OrderHandler:    orderH,
-		PaymentHandler:  paymentH,
-		IdempotencyRepo: idemRepo,
-		JWTVerifier:     middleware.NewJWTVerifier(sharedKS),
-		AuthLimiter:     opts.AuthLimiter,
-		AuthFallback:    opts.AuthFallback,
-		GlobalLimiter:   opts.GlobalLimiter,
-		GlobalFallback:  opts.GlobalFallback,
-		TrustedProxies:  trusted,
-		AllowedOrigins:  []string{testOrigin},
-		AuthCapacity:    opts.AuthCapacity,
-		GlobalCapacity:  opts.GlobalCapacity,
-		Prod:            false,
+		AuthHandler:      authH,
+		MeHandler:        meH,
+		CatalogHandler:   catalogH,
+		CartHandler:      cartH,
+		CheckoutHandler:  checkoutH,
+		OrderHandler:     orderH,
+		PaymentHandler:   paymentH,
+		RefundHandler:    refundH,
+		ReconcileHandler: reconcileH,
+		IdempotencyRepo:  idemRepo,
+		JWTVerifier:      middleware.NewJWTVerifier(sharedKS),
+		AuthLimiter:      opts.AuthLimiter,
+		AuthFallback:     opts.AuthFallback,
+		GlobalLimiter:    opts.GlobalLimiter,
+		GlobalFallback:   opts.GlobalFallback,
+		TrustedProxies:   trusted,
+		AllowedOrigins:   []string{testOrigin},
+		AuthCapacity:     opts.AuthCapacity,
+		GlobalCapacity:   opts.GlobalCapacity,
+		Prod:             false,
 	})
 
 	srv := httptest.NewServer(router)
 	t.Cleanup(srv.Close)
 	return &testServer{
 		URL: srv.URL, Srv: srv, KS: sharedKS, Pool: sharedPool,
-		Redis: sharedRedis, PaymentSvc: paymentSvc,
+		Redis: sharedRedis, PaymentSvc: paymentSvc, RefundSvc: refundSvc,
 	}
 }
 

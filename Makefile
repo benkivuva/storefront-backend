@@ -39,6 +39,14 @@ migrate-version:
 test-int:
 > go test -race -v ./test/integration/...
 
+# Executable provider contract. Fixtures always run; SANDBOX=1 adds the
+# credential-gated sandbox layer. No code changes are needed to go live.
+PROVIDER ?=
+SANDBOX ?= 0
+test-contract:
+> @if [ -z "$(PROVIDER)" ]; then echo "usage: make test-contract PROVIDER=paystack|daraja|mock [SANDBOX=1]"; exit 1; fi
+> PROVIDER=$(PROVIDER) CONTRACT_SANDBOX=$(SANDBOX) go test -count=1 -v ./test/contract/...
+
 .PHONY: genkey
 genkey:
 > @if [ -f $(HOME)/.storefront-dev-key ]; then \
