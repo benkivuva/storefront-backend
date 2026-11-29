@@ -512,6 +512,28 @@ func TestSprint7_Refund_OverLimitRejected(t *testing.T) {
 	if issued != 0 {
 		t.Errorf("no RefundIssued event expected, got %d", issued)
 	}
+
+	// The rejection must happen before the provider is called. Use a counting
+	// provider so the assertion is explicit rather than inferred from the row.
+	provider := &countingProvider{}
+	gen := idgen.New()
+	svc := service.NewRefundService(
+		postgres.NewOrderRepo(s.Pool, gen),
+		postgres.NewPaymentRepo(s.Pool),
+		postgres.NewRefundRepo(s.Pool),
+		provider, gen, clock.New(),
+	)
+	_, _, err := svc.Request(context.Background(), f.adminID, mustParseID(t, f.orderID),
+		f.totalMinor+1, "too much", "s7-over-direct-"+uniqueXFF(t))
+	if err == nil {
+		t.Fatal("expected over-limit rejection")
+	}
+	provider.mu.Lock()
+	calls := provider.calls
+	provider.mu.Unlock()
+	if calls != 0 {
+		t.Errorf("provider called %d times for a rejected refund", calls)
+	}
 }
 
 func TestSprint7_Refund_RequiresIdempotencyKey(t *testing.T) {
