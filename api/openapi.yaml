@@ -79,7 +79,7 @@ components:
       properties:
         id: { type: string, format: uuid }
         order_number: { type: integer, format: int64 }
-        status: { type: string, enum: [PENDING_PAYMENT, PAID, FULFILLING, SHIPPED, DELIVERED, CANCELLED] }
+        status: { type: string, enum: [PENDING_PAYMENT, PAID, FULFILLING, SHIPPED, DELIVERED, CANCELLED, REFUND_PENDING, REFUNDED] }
         subtotal_minor: { type: integer }
         tax_minor: { type: integer }
         delivery_fee_minor: { type: integer }
@@ -107,7 +107,7 @@ components:
       properties:
         payment_id: { type: string, format: uuid, description: Our internal payment UUID. }
         provider_reference: { type: string, description: Reference the payment provider uses for callbacks. }
-        provider: { type: string, example: mock }
+        provider: { type: string, enum: [paystack, mpesa_daraja, mock], example: mock }
         order_id: { type: string, format: uuid }
         method: { type: string, enum: [card, mpesa, airtel_money] }
         status: { type: string, enum: [INITIATED, PENDING, SUCCEEDED, FAILED, EXPIRED, ORPHANED] }
@@ -116,6 +116,34 @@ components:
         failure_reason: { type: string }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+
+    Refund:
+      type: object
+      properties:
+        refund_id: { type: string, format: uuid }
+        payment_id: { type: string, format: uuid }
+        order_id: { type: string, format: uuid }
+        amount_minor: { type: integer }
+        currency: { type: string }
+        status: { type: string, enum: [PENDING, SUCCEEDED, FAILED] }
+        provider_reference: { type: string }
+        reason: { type: string }
+        failure_reason: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    ReconciliationRun:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        provider: { type: string }
+        window_start: { type: string, format: date-time }
+        window_end: { type: string, format: date-time }
+        matched_count: { type: integer }
+        missing_count: { type: integer }
+        drift_minor: { type: integer }
+        details: { type: string }
+        created_at: { type: string, format: date-time }
 
 paths:
   /api/v1/auth/register:
@@ -323,7 +351,11 @@ paths:
   /api/v1/orders/{id}/payments:
     post:
       summary: Initiate a payment
-      description: Requires Idempotency-Key. Returns our payment_id and the provider reference.
+      description: |
+        Requires Idempotency-Key. Routes by method: card/airtel_money to
+        Paystack, mpesa to Daraja. Returns our payment_id and the provider
+        reference. A provider 429/5xx/timeout leaves the payment INITIATED and
+        returns 503; retrying is safe.
       security: [{ BearerAuth: [] }]
       parameters:
         - in: path
@@ -334,9 +366,21 @@ paths:
           name: Idempotency-Key
           required: true
           schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [method]
+              properties:
+                method: { type: string, enum: [card, mpesa, airtel_money] }
+                phone: { type: string, description: Required for mobile money. }
       responses:
-        '202': { description: Payment initiated }
-        '409': { description: Order is not payable or expired }
+        '202': { description: Payment initiated (next_action redirect or await_prompt) }
+        '409': { description: Order is not payable or a payment is already open }
+        '502': { description: Provider rejected the request terminally }
+        '503': { description: Provider unavailable; payment stays INITIATED }
 
   /api/v1/orders/{id}/payments/status:
     get:
@@ -350,6 +394,28 @@ paths:
       responses:
         '200': { description: Latest payment }
         '404': { description: Order or payment not found }
+
+  /api/v1/orders/{id}/refunds:
+    get:
+      summary: List refunds for one of the caller's orders
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Refunds
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  refunds:
+                    type: array
+                    items: { $ref: '#/components/schemas/Refund' }
+        '404': { description: Order not found or not owned }
 
   /api/v1/orders/{id}/cancel:
     post:
@@ -386,19 +452,102 @@ paths:
                     items: { $ref: '#/components/schemas/Payment' }
         '403': { description: Forbidden }
 
+  /api/v1/admin/orders/{id}/refunds:
+    get:
+      summary: List refunds for an order (Admin only)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Refunds
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  refunds:
+                    type: array
+                    items: { $ref: '#/components/schemas/Refund' }
+        '403': { description: Forbidden }
+    post:
+      summary: Issue a refund (Admin only)
+      description: |
+        Idempotency-Key is required. The amount is reserved under a row lock, so
+        concurrent partial refunds can never exceed the captured amount. A full
+        refund moves the order to REFUNDED; a partial refund leaves it PAID or
+        FULFILLING. Restocking is not automatic.
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount_minor]
+              properties:
+                amount_minor: { type: integer, minimum: 1 }
+                reason: { type: string }
+      responses:
+        '201':
+          description: Refund created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Refund' }
+        '200': { description: Idempotent replay of an existing refund }
+        '409': { description: Refund exceeds captured amount or order not refundable }
+        '422': { description: Provider does not support refunds }
+        '502': { description: Provider rejected the refund terminally }
+        '503': { description: Provider unavailable; refund recorded FAILED and retryable }
+
+  /api/v1/admin/reconciliation/runs:
+    get:
+      summary: List reconciler sweeps (Admin only)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+      responses:
+        '200':
+          description: Reconciliation runs
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  runs:
+                    type: array
+                    items: { $ref: '#/components/schemas/ReconciliationRun' }
+        '403': { description: Forbidden }
+
   /api/v1/webhooks/{provider}:
     post:
       summary: Provider payment callback
       description: |
-        Unauthenticated but signature-verified by the configured provider
-        adapter. Deduplicated by provider event id. A success for an order that
-        was already cancelled or expired marks the payment ORPHANED and emits a
+        Unauthenticated but verified by the provider adapter. Paystack uses an
+        HMAC-SHA512 signature over the raw body; the mock accepts unsigned JSON
+        for local tests. Daraja callbacks use the dedicated token paths below.
+        Deduplicated by provider event id. A success for an order that was
+        already cancelled or expired marks the payment ORPHANED and emits a
         PaymentOrphaned event instead of silently dropping it.
       parameters:
         - in: path
           name: provider
           required: true
-          schema: { type: string, example: mock }
+          schema: { type: string, enum: [paystack, mock], example: paystack }
       requestBody:
         required: true
         content:
@@ -416,9 +565,53 @@ paths:
                 failure_reason: { type: string }
                 simulate:
                   type: string
-                  enum: [invalid_signature, amount_mismatch, unknown_status]
+                  enum: [invalid_signature, amount_mismatch, currency_mismatch, unknown_status, ignored, rate_limited, server_error, timeout]
                   description: Mock-only hook for tests.
       responses:
         '200': { description: Callback accepted or already processed }
         '400': { description: Invalid signature or payload }
         '404': { description: Unknown payment reference }
+        '409': { description: Amount or currency mismatch }
+
+  /api/v1/webhooks/daraja/{token}/stk:
+    post:
+      summary: Daraja STK callback
+      description: |
+        Requires the secret path token to match DARAJA_CALLBACK_PATH_TOKEN and
+        the source IP to be in DARAJA_ALLOWED_IPS. Confirms the
+        CheckoutRequestID and amount with STK Query before marking a payment
+        successful.
+      parameters:
+        - in: path
+          name: token
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Callback accepted }
+        '400': { description: Malformed callback }
+        '403': { description: Callback IP not allowed }
+        '404': { description: Unknown token or payment reference }
+
+  /api/v1/webhooks/daraja/{token}/reversal-result:
+    post:
+      summary: Daraja refund result callback
+      parameters:
+        - in: path
+          name: token
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Result accepted }
+        '403': { description: Callback IP not allowed }
+
+  /api/v1/webhooks/daraja/{token}/reversal-timeout:
+    post:
+      summary: Daraja refund timeout callback
+      parameters:
+        - in: path
+          name: token
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Timeout accepted }
+        '403': { description: Callback IP not allowed }

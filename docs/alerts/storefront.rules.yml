@@ -71,3 +71,76 @@ groups:
         annotations:
           summary: "No cache hits are being recorded"
           runbook: "docs/runbooks/cache.md"
+
+  - name: storefront-payments
+    interval: 30s
+    rules:
+      - alert: PaymentSignatureFailureSpike
+        expr: sum by (provider) (increase(payment_webhook_signature_failures_total[5m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+          service: storefront-api
+        annotations:
+          summary: "Webhooks are failing signature or token verification"
+          description: "{{ $labels.provider }} has {{ $value }} rejected webhooks in 5 minutes."
+          runbook: "docs/runbooks/payments.md"
+
+      - alert: PaymentReconciliationStale
+        expr: time() - payment_reconciliation_last_success_timestamp > 900
+        for: 5m
+        labels:
+          severity: critical
+          service: storefront-worker
+        annotations:
+          summary: "The payment reconciler has not completed a sweep"
+          description: "Last successful sweep for {{ $labels.provider }} was {{ $value | humanizeDuration }} ago."
+          runbook: "docs/runbooks/reconciliation.md"
+
+      - alert: PaymentReconciliationDrift
+        expr: payment_reconciliation_drift_minor > 0
+        for: 5m
+        labels:
+          severity: critical
+          service: storefront-worker
+        annotations:
+          summary: "Captured payments are not attached to orders"
+          description: "{{ $labels.provider }} drift is {{ $value }} minor units."
+          runbook: "docs/runbooks/reconciliation.md"
+
+      - alert: PaymentsStuck
+        expr: payment_reconciliation_stuck_total > 10
+        for: 15m
+        labels:
+          severity: warning
+          service: storefront-worker
+        annotations:
+          summary: "Payments are stuck open past the reconciliation threshold"
+          description: "{{ $labels.provider }} has {{ $value }} payments still pending."
+          runbook: "docs/runbooks/payments.md"
+
+      - alert: PaymentProviderOutage
+        expr: |
+          sum by (provider) (rate(payment_initiated_total{outcome="retryable"}[5m]))
+            /
+          clamp_min(sum by (provider) (rate(payment_initiated_total[5m])), 0.001)
+            > 0.2
+        for: 10m
+        labels:
+          severity: critical
+          service: storefront-api
+        annotations:
+          summary: "A payment provider is failing most initiations"
+          description: "{{ $labels.provider }} retryable rate is above 20%."
+          runbook: "docs/runbooks/provider-outage.md"
+
+      - alert: RefundFailureSpike
+        expr: sum by (provider) (increase(refund_total{outcome=~"failed|rejected"}[10m])) > 2
+        for: 5m
+        labels:
+          severity: warning
+          service: storefront-api
+        annotations:
+          summary: "Refunds are failing"
+          description: "{{ $labels.provider }} had {{ $value }} failed or rejected refunds in 10 minutes."
+          runbook: "docs/runbooks/refunds.md"
