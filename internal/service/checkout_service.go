@@ -89,6 +89,7 @@ func (s *CheckoutService) Checkout(ctx context.Context, userID, addressID domain
 			ProductID:      p.ID(),
 			SKU:            p.SKU(),
 			ProductName:    p.Name(),
+			ETIMSItemCode:  p.EtimsItemCode(),
 			Quantity:       item.Quantity(),
 			UnitPrice:      p.Price(),
 			TaxClass:       p.TaxClass(),

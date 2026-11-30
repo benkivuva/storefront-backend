@@ -204,6 +204,46 @@ type EventHandler interface {
 	Handle(ctx context.Context, event OutboxEvent) error
 }
 
+// TaxInvoiceProvider issues statutory invoices and credit notes. It is an
+// asynchronous side effect: checkout, payment confirmation, and refund
+// completion never call it directly.
+type TaxInvoiceProvider interface {
+	Name() string
+	IssueSale(ctx context.Context, inv SaleInvoice) (IssuedInvoice, error)
+	IssueCreditNote(ctx context.Context, cn CreditNote) (IssuedInvoice, error)
+	Status(ctx context.Context, ref string) (IssuedInvoice, error)
+}
+
+// TaxInvoiceRepository persists the tax-invoice state machine. MarkIssued and
+// MarkFailed also update the owning order's etims_status projection.
+type TaxInvoiceRepository interface {
+	Create(ctx context.Context, inv *TaxInvoice) error
+	GetByID(ctx context.Context, id ID) (*TaxInvoice, error)
+	GetByOrderKind(ctx context.Context, orderID ID, kind TaxInvoiceKind) (*TaxInvoice, error)
+	GetByRefund(ctx context.Context, refundID ID) (*TaxInvoice, error)
+	List(ctx context.Context, filter TaxInvoiceFilter, limit int, cursor time.Time) ([]*TaxInvoice, error)
+	ClaimDue(ctx context.Context, now time.Time, lease time.Duration, limit int) ([]*TaxInvoice, error)
+	MarkIssued(ctx context.Context, inv *TaxInvoice) error
+	MarkFailed(ctx context.Context, inv *TaxInvoice) error
+	ScheduleRetry(ctx context.Context, inv *TaxInvoice) error
+	Pause(ctx context.Context, inv *TaxInvoice) error
+	ResetForRetry(ctx context.Context, inv *TaxInvoice) error
+	OldestOpen(ctx context.Context) (time.Time, error)
+
+	// SumActiveCreditNotesByOrder returns the gross credit already reserved or
+	// issued for an order (PENDING, PAUSED, and ISSUED). It is used to stop a
+	// second captured payment on the same order from producing a duplicate
+	// full-order credit note.
+	SumActiveCreditNotesByOrder(ctx context.Context, orderID ID) (int64, error)
+}
+
+// TaxBackfillRepository finds rows that predate Sprint 8. Both methods are
+// bounded by a mandatory date window.
+type TaxBackfillRepository interface {
+	ListPaidOrdersMissingSale(ctx context.Context, from, to time.Time, limit int) ([]ID, error)
+	ListSucceededRefundsMissingCreditNote(ctx context.Context, from, to time.Time, limit int) ([]ID, error)
+}
+
 type MailMessage struct {
 	To      string
 	Subject string

@@ -59,11 +59,11 @@ RETURNING order_number`,
 	for _, item := range o.Items() {
 		_, err = tx.Exec(ctx, `
 INSERT INTO order_items (
-id, order_id, product_id, sku, product_name, quantity,
+id, order_id, product_id, sku, product_name, etims_item_code, quantity,
 unit_price_minor, tax_class, tax_rate_bp, line_gross_minor, line_vat_minor
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
 			toUUID(r.ids.NewID()), toUUID(o.ID()), toUUID(item.ProductID),
-			item.SKU, item.ProductName, item.Quantity,
+			item.SKU, item.ProductName, nullString(item.ETIMSItemCode), item.Quantity,
 			item.UnitPrice.AmountMinor(), string(item.TaxClass), item.TaxRateBp,
 			item.LineGrossMinor, item.LineVat.AmountMinor())
 		if err != nil {
@@ -113,7 +113,7 @@ FROM orders WHERE id = $1`, toUUID(id)).Scan(
 	fee, _ := domain.New(deliveryFee, orderCurrency)
 
 	rows, err := r.pool.Query(ctx, `
-SELECT product_id, sku, product_name, quantity,
+SELECT product_id, sku, product_name, coalesce(etims_item_code, ''), quantity,
        unit_price_minor, tax_class, tax_rate_bp, line_gross_minor, line_vat_minor
 FROM order_items WHERE order_id = $1 ORDER BY id ASC`, toUUID(id))
 	if err != nil {
@@ -126,6 +126,7 @@ FROM order_items WHERE order_id = $1 ORDER BY id ASC`, toUUID(id))
 		var (
 			prodID    pgtype.UUID
 			sku, name string
+			etimsCode string
 			qty       int
 			unitPrice int64
 			taxClass  string
@@ -133,7 +134,7 @@ FROM order_items WHERE order_id = $1 ORDER BY id ASC`, toUUID(id))
 			lineGross int64
 			lineVat   int64
 		)
-		if err := rows.Scan(&prodID, &sku, &name, &qty, &unitPrice, &taxClass, &taxRate, &lineGross, &lineVat); err != nil {
+		if err := rows.Scan(&prodID, &sku, &name, &etimsCode, &qty, &unitPrice, &taxClass, &taxRate, &lineGross, &lineVat); err != nil {
 			return nil, fmt.Errorf("item scan: %w", err)
 		}
 		uPrice, _ := domain.New(unitPrice, orderCurrency)
@@ -142,6 +143,7 @@ FROM order_items WHERE order_id = $1 ORDER BY id ASC`, toUUID(id))
 			ProductID:      fromUUID(prodID),
 			SKU:            sku,
 			ProductName:    name,
+			ETIMSItemCode:  etimsCode,
 			Quantity:       qty,
 			UnitPrice:      uPrice,
 			TaxClass:       domain.TaxClass(taxClass),

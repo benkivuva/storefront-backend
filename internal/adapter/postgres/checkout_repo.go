@@ -104,11 +104,11 @@ RETURNING order_number`,
 	for _, item := range items {
 		_, err = tx.Exec(ctx, `
 INSERT INTO order_items (
-id, order_id, product_id, sku, product_name, quantity,
+id, order_id, product_id, sku, product_name, etims_item_code, quantity,
 unit_price_minor, tax_class, tax_rate_bp, line_gross_minor, line_vat_minor
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
 			toUUID(r.ids.NewID()), toUUID(o.ID()), toUUID(item.ProductID),
-			item.SKU, item.ProductName, item.Quantity,
+			item.SKU, item.ProductName, nullString(item.ETIMSItemCode), item.Quantity,
 			item.UnitPrice.AmountMinor(), string(item.TaxClass), item.TaxRateBp,
 			item.LineGrossMinor, item.LineVat.AmountMinor())
 		if err != nil {

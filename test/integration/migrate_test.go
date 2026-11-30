@@ -59,6 +59,7 @@ func TestMigrations_RoundTrip(t *testing.T) {
 		"refresh_tokens",
 		"refunds",
 		"stock_movements",
+		"tax_invoices",
 		"tax_rates",
 		"users",
 	}

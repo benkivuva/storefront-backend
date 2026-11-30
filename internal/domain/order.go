@@ -65,6 +65,7 @@ type OrderItemSnapshot struct {
 	ProductID      ID
 	SKU            string
 	ProductName    string
+	ETIMSItemCode  string
 	Quantity       int
 	UnitPrice      Money
 	TaxClass       TaxClass
