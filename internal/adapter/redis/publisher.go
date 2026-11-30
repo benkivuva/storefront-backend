@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
@@ -28,6 +29,7 @@ func (p *EventPublisher) Publish(ctx context.Context, e domain.OutboxEvent) erro
 	values := map[string]interface{}{
 		"event_id":       e.ID.String(),
 		"event_type":     e.EventType,
+		"schema_version": strconv.Itoa(e.EffectiveSchemaVersion()),
 		"aggregate_type": e.AggregateType,
 		"aggregate_id":   e.AggregateID.String(),
 		"payload":        string(e.Payload),

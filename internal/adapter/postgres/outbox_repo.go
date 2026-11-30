@@ -22,9 +22,10 @@ func NewOutboxRepo(pool *pgxpool.Pool) *OutboxRepo {
 
 func (r *OutboxRepo) Create(ctx context.Context, e domain.OutboxEvent) error {
 	_, err := r.pool.Exec(ctx, `
-INSERT INTO outbox_events (event_id, aggregate_type, aggregate_id, event_type, payload, trace_context, created_at)
-VALUES ($1, $2, $3, $4, $5, nullif($6, '')::jsonb, $7)`,
-		toUUID(e.ID), e.AggregateType, toUUID(e.AggregateID), e.EventType, e.Payload, e.TraceContext, e.CreatedAt)
+INSERT INTO outbox_events (event_id, aggregate_type, aggregate_id, event_type, schema_version, payload, trace_context, created_at)
+VALUES ($1, $2, $3, $4, $5, $6, nullif($7, '')::jsonb, $8)`,
+		toUUID(e.ID), e.AggregateType, toUUID(e.AggregateID), e.EventType,
+		e.EffectiveSchemaVersion(), e.Payload, e.TraceContext, e.CreatedAt)
 	if err != nil {
 		return fmt.Errorf("outbox create: %w", err)
 	}
@@ -33,7 +34,7 @@ VALUES ($1, $2, $3, $4, $5, nullif($6, '')::jsonb, $7)`,
 
 func (r *OutboxRepo) FetchPending(ctx context.Context, limit int) ([]domain.OutboxEvent, error) {
 	rows, err := r.pool.Query(ctx, `
-SELECT event_id, aggregate_type, aggregate_id, event_type, payload, attempts, coalesce(last_error, ''), created_at, coalesce(trace_context::text, '')
+SELECT event_id, aggregate_type, aggregate_id, event_type, schema_version, payload, attempts, coalesce(last_error, ''), created_at, coalesce(trace_context::text, '')
 FROM outbox_events
 WHERE status = 'pending' AND next_attempt_at <= now()
 ORDER BY id ASC
@@ -52,6 +53,7 @@ FOR UPDATE SKIP LOCKED`, limit)
 			&e.AggregateType,
 			(*[16]byte)(&e.AggregateID),
 			&e.EventType,
+			&e.SchemaVersion,
 			&e.Payload,
 			&e.Attempts,
 			&e.LastError,
@@ -70,7 +72,7 @@ FOR UPDATE SKIP LOCKED`, limit)
 
 func (r *OutboxRepo) FetchPublishedInRange(ctx context.Context, from, to time.Time, limit int) ([]domain.OutboxEvent, error) {
 	rows, err := r.pool.Query(ctx, `
-SELECT event_id, aggregate_type, aggregate_id, event_type, payload, attempts, coalesce(last_error, ''), created_at, coalesce(trace_context::text, '')
+SELECT event_id, aggregate_type, aggregate_id, event_type, schema_version, payload, attempts, coalesce(last_error, ''), created_at, coalesce(trace_context::text, '')
 FROM outbox_events
 WHERE status = 'published' AND created_at >= $1 AND created_at <= $2
 ORDER BY id ASC
@@ -88,6 +90,7 @@ LIMIT $3`, from, to, limit)
 			&e.AggregateType,
 			(*[16]byte)(&e.AggregateID),
 			&e.EventType,
+			&e.SchemaVersion,
 			&e.Payload,
 			&e.Attempts,
 			&e.LastError,

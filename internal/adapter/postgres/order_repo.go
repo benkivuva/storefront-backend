@@ -280,7 +280,7 @@ WHERE order_id = $1 AND status IN ('INITIATED', 'PENDING')`,
 	if len(hist) == 0 {
 		return fmt.Errorf("order has no history")
 	}
-	latest := hist[len(hist)-1]
+	latest := o.History()[len(o.History())-1]
 	if _, err := tx.Exec(ctx, `
 INSERT INTO order_status_history (order_id, from_status, to_status, actor, reason, created_at)
 VALUES ($1, $2, $3, $4, $5, $6)`,
@@ -288,15 +288,33 @@ VALUES ($1, $2, $3, $4, $5, $6)`,
 		return fmt.Errorf("order cancel history: %w", err)
 	}
 
+	// OrderCancelled is kept for existing consumers. OrderStatusChanged is the
+	// versioned, generic envelope datasync consumes, and carries the same
+	// transition fields in one shape for every future status.
 	payload, _ := json.Marshal(map[string]any{
 		"order_id": o.ID().String(),
-		"reason":   "cancelled_by_customer",
+		"reason":   latest.Reason,
 	})
 	if _, err := tx.Exec(ctx, `
 INSERT INTO outbox_events (event_id, aggregate_type, aggregate_id, event_type, payload, created_at)
 VALUES ($1, 'order', $2, 'OrderCancelled', $3, $4)`,
 		toUUID(r.ids.NewID()), toUUID(o.ID()), payload, o.UpdatedAt()); err != nil {
 		return fmt.Errorf("order cancel outbox: %w", err)
+	}
+
+	statusPayload, _ := json.Marshal(map[string]any{
+		"order_id":    o.ID().String(),
+		"from":        string(latest.From),
+		"to":          string(latest.To),
+		"actor":       latest.Actor,
+		"reason":      latest.Reason,
+		"occurred_at": latest.At,
+	})
+	if _, err := tx.Exec(ctx, `
+INSERT INTO outbox_events (event_id, aggregate_type, aggregate_id, event_type, payload, created_at)
+VALUES ($1, 'order', $2, 'OrderStatusChanged', $3, $4)`,
+		toUUID(r.ids.NewID()), toUUID(o.ID()), statusPayload, latest.At); err != nil {
+		return fmt.Errorf("order status changed outbox: %w", err)
 	}
 
 	return tx.Commit(ctx)

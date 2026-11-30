@@ -79,6 +79,9 @@ func TestOutboxRepo_Lifecycle(t *testing.T) {
 	if events[0].ID != evt1.ID || events[1].ID != evt2.ID {
 		t.Fatalf("events out of order")
 	}
+	if events[0].SchemaVersion != 1 || events[0].EffectiveSchemaVersion() != 1 {
+		t.Fatalf("schema version = %d, want default 1", events[0].SchemaVersion)
+	}
 
 	// 3. MarkPublished (evt1)
 	if err := repo.MarkPublished(ctx, evt1.ID); err != nil {

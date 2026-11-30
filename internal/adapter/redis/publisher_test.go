@@ -44,6 +44,9 @@ func TestEventPublisher_Publish(t *testing.T) {
 	if fields["event_type"] != "OrderCreated" {
 		t.Errorf("event_type = %v", fields["event_type"])
 	}
+	if fields["schema_version"] != "1" {
+		t.Errorf("schema_version = %v, want 1", fields["schema_version"])
+	}
 	if fields["aggregate_type"] != "order" {
 		t.Errorf("aggregate_type = %v", fields["aggregate_type"])
 	}

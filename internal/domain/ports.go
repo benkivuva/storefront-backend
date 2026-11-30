@@ -118,11 +118,22 @@ type OutboxEvent struct {
 	AggregateType string
 	AggregateID   ID
 	EventType     string
+	SchemaVersion int
 	Payload       []byte
 	TraceContext  string
 	Attempts      int
 	LastError     string
 	CreatedAt     time.Time
+}
+
+// EffectiveSchemaVersion returns the event's schema version, treating the
+// zero value as version 1. Events created before Sprint 8 did not carry the
+// field, and the database default has always been 1.
+func (e OutboxEvent) EffectiveSchemaVersion() int {
+	if e.SchemaVersion <= 0 {
+		return 1
+	}
+	return e.SchemaVersion
 }
 
 type OutboxRepository interface {
