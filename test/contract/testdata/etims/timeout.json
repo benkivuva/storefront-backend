@@ -1,0 +1,7 @@
+{
+  "http_status": 500,
+  "body": {
+    "code": "PROVIDER_ERROR",
+    "message": "internal error"
+  }
+}

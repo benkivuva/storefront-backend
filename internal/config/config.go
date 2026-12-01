@@ -96,6 +96,34 @@ type Config struct {
 	ReconcileInterval time.Duration `env:"RECONCILE_INTERVAL" envDefault:"5m"`
 	OrphanAutoRefund  bool          `env:"ORPHAN_AUTO_REFUND" envDefault:"false"`
 	RefundMaxAge      time.Duration `env:"REFUND_MAX_AGE"     envDefault:"4320h"`
+
+	// eTIMS (KRA tax invoicing). The mock mode is the local/CI default and
+	// never opens a socket. Sandbox and live refuse to start without
+	// credentials; live additionally requires an explicit Finance sign-off.
+	ETIMSMode              string        `env:"ETIMS_MODE"             envDefault:"mock"`
+	ETIMSBaseURL           string        `env:"ETIMS_BASE_URL"`
+	ETIMSTIN               string        `env:"ETIMS_TIN"`
+	ETIMSBranchID          string        `env:"ETIMS_BRANCH_ID"        envDefault:"00"`
+	ETIMSDeviceSerial      string        `env:"ETIMS_DEVICE_SERIAL"`
+	ETIMSCommKey           string        `env:"ETIMS_COMM_KEY"`
+	ETIMSClientID          string        `env:"ETIMS_CLIENT_ID"`
+	ETIMSClientSecret      string        `env:"ETIMS_CLIENT_SECRET"`
+	ETIMSTimeout           time.Duration `env:"ETIMS_TIMEOUT"          envDefault:"10s"`
+	ETIMSMaxAttempts       int           `env:"ETIMS_MAX_ATTEMPTS"     envDefault:"8"`
+	ETIMSRetryBase         time.Duration `env:"ETIMS_RETRY_BASE"       envDefault:"30s"`
+	ETIMSRetryMax          time.Duration `env:"ETIMS_RETRY_MAX"        envDefault:"30m"`
+	ETIMSPauseAfter        time.Duration `env:"ETIMS_PAUSE_AFTER"      envDefault:"1h"`
+	ETIMSRetryInterval     time.Duration `env:"ETIMS_RETRY_INTERVAL"   envDefault:"15s"`
+	ETIMSBatch             int           `env:"ETIMS_BATCH"            envDefault:"25"`
+	ETIMSCreditWait        time.Duration `env:"ETIMS_CREDIT_WAIT"      envDefault:"30s"`
+	ETIMSIssueForAll       bool          `env:"ETIMS_ISSUE_FOR_ALL"    envDefault:"true"`
+	ETIMSTaxCodeStandard   string        `env:"ETIMS_TAX_CODE_STANDARD" envDefault:"A"`
+	ETIMSTaxCodeZero       string        `env:"ETIMS_TAX_CODE_ZERO"     envDefault:"B"`
+	ETIMSTaxCodeExempt     string        `env:"ETIMS_TAX_CODE_EXEMPT"   envDefault:"C"`
+	ETIMSDeliveryItemCode  string        `env:"ETIMS_DELIVERY_ITEM_CODE" envDefault:"DELIVERY"`
+	ETIMSDeliveryTaxClass  string        `env:"ETIMS_DELIVERY_TAX_CLASS" envDefault:"ZERO_RATED"`
+	ETIMSDeliveryTaxRateBp int           `env:"ETIMS_DELIVERY_TAX_RATE_BP" envDefault:"0"`
+	ETIMSLiveSignoff       bool          `env:"ETIMS_LIVE_SIGNOFF"     envDefault:"false"`
 }
 
 func Load() (*Config, error) {
@@ -179,6 +207,54 @@ func (c *Config) validateDaraja() error {
 	}
 	if mode == "live" && len(c.DarajaAllowedIPs) == 0 {
 		return fmt.Errorf("DARAJA_ALLOWED_IPS required in live mode")
+	}
+	return nil
+}
+
+func (c *Config) validateETIMS() error {
+	switch c.ETIMSMode {
+	case "mock", "sandbox", "live":
+	default:
+		return fmt.Errorf("ETIMS_MODE must be mock|sandbox|live, got %q", c.ETIMSMode)
+	}
+	if c.IsProduction() && c.ETIMSMode == "mock" {
+		return fmt.Errorf("ETIMS_MODE=mock is forbidden when ENV=production")
+	}
+	if c.ETIMSMode != "mock" {
+		var missing []string
+		for name, value := range map[string]string{
+			"ETIMS_BASE_URL":      c.ETIMSBaseURL,
+			"ETIMS_TIN":           c.ETIMSTIN,
+			"ETIMS_BRANCH_ID":     c.ETIMSBranchID,
+			"ETIMS_DEVICE_SERIAL": c.ETIMSDeviceSerial,
+			"ETIMS_COMM_KEY":      c.ETIMSCommKey,
+		} {
+			if value == "" {
+				missing = append(missing, name)
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("eTIMS %s mode requires %s", c.ETIMSMode, strings.Join(missing, ", "))
+		}
+	}
+	if c.ETIMSMode == "live" && !c.ETIMSLiveSignoff {
+		return fmt.Errorf("ETIMS_MODE=live requires ETIMS_LIVE_SIGNOFF=true after Finance/Tax sign-off")
+	}
+	if c.ETIMSTimeout <= 0 || c.ETIMSRetryBase <= 0 || c.ETIMSRetryMax <= 0 ||
+		c.ETIMSPauseAfter <= 0 || c.ETIMSRetryInterval <= 0 || c.ETIMSCreditWait <= 0 {
+		return fmt.Errorf("eTIMS timeouts, retry backoff, pause window, credit wait, and interval must be positive")
+	}
+	if c.ETIMSDeliveryTaxClass == "" || c.ETIMSDeliveryTaxRateBp < 0 {
+		return fmt.Errorf("ETIMS_DELIVERY_TAX_CLASS is required and ETIMS_DELIVERY_TAX_RATE_BP must be non-negative")
+	}
+	if c.ETIMSRetryMax < c.ETIMSRetryBase {
+		return fmt.Errorf("ETIMS_RETRY_MAX must be >= ETIMS_RETRY_BASE")
+	}
+	if c.ETIMSMaxAttempts <= 0 || c.ETIMSBatch <= 0 {
+		return fmt.Errorf("ETIMS_MAX_ATTEMPTS and ETIMS_BATCH must be positive")
+	}
+	if c.ETIMSTaxCodeStandard == "" || c.ETIMSTaxCodeZero == "" || c.ETIMSTaxCodeExempt == "" {
+		return fmt.Errorf("ETIMS_TAX_CODE_STANDARD, ETIMS_TAX_CODE_ZERO, and ETIMS_TAX_CODE_EXEMPT are required")
 	}
 	return nil
 }
@@ -334,6 +410,9 @@ func (c *Config) validate() error {
 	}
 	if c.RefundMaxAge < 0 {
 		return fmt.Errorf("REFUND_MAX_AGE must be non-negative")
+	}
+	if err := c.validateETIMS(); err != nil {
+		return err
 	}
 	if c.IsStaging() || c.IsProduction() {
 		if c.DatabaseURL == "" {

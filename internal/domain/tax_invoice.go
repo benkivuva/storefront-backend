@@ -19,6 +19,7 @@ var (
 	ErrCreditNoteWithoutRefund   = errors.New("domain: credit note requires a refund id")
 	ErrSaleWithRefund            = errors.New("domain: sale invoice cannot reference a refund")
 	ErrCreditNoteExceedsOriginal = errors.New("domain: credit note exceeds creditable amount")
+	ErrDuplicateInvoice          = errors.New("domain: provider reports a duplicate invoice")
 )
 
 // TaxInvoiceKind distinguishes the sale document from its reversal.

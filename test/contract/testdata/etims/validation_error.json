@@ -1,0 +1,7 @@
+{
+  "http_status": 422,
+  "body": {
+    "code": "VALIDATION_ERROR",
+    "message": "item_code is required"
+  }
+}

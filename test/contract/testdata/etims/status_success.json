@@ -1,0 +1,10 @@
+{
+  "http_status": 200,
+  "body": {
+    "reference": "KRA-SALE-0001",
+    "invoice_number": "ETIMS-INV-0001",
+    "receipt_signature": "sale-signature",
+    "qr_payload": "https://etims.kra.go.ke/receipt/KRA-SALE-0001",
+    "issued_at": "2026-11-29T10:00:00Z"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "http_status": 429,
+  "body": {
+    "code": "RATE_LIMITED",
+    "message": "too many requests"
+  }
+}

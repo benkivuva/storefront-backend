@@ -24,10 +24,10 @@ func providerName(t *testing.T) string {
 		name = "mock"
 	}
 	switch name {
-	case "mock", "paystack", "daraja", "mpesa_daraja":
+	case "mock", "paystack", "daraja", "mpesa_daraja", "etims":
 		return name
 	default:
-		t.Fatalf("unknown PROVIDER %q (want mock|paystack|daraja)", name)
+		t.Fatalf("unknown PROVIDER %q (want mock|paystack|daraja|etims)", name)
 		return ""
 	}
 }

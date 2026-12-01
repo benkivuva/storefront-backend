@@ -1,0 +1,10 @@
+{
+  "http_status": 200,
+  "body": {
+    "reference": "KRA-CN-0001",
+    "invoice_number": "ETIMS-CN-0001",
+    "receipt_signature": "credit-note-signature",
+    "qr_payload": "https://etims.kra.go.ke/receipt/KRA-CN-0001",
+    "issued_at": "2026-11-29T10:05:00Z"
+  }
+}

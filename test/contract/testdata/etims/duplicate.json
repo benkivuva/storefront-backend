@@ -1,0 +1,7 @@
+{
+  "http_status": 409,
+  "body": {
+    "code": "DUPLICATE_INVOICE",
+    "message": "invoice already submitted"
+  }
+}
