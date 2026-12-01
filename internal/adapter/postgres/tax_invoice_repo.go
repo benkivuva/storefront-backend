@@ -212,6 +212,17 @@ WHERE id = $1`, toUUID(inv.ID), nullString(inv.LastError), inv.UpdatedAt); err !
 			toUUID(inv.OrderID), inv.UpdatedAt); err != nil {
 			return fmt.Errorf("order etims failed: %w", err)
 		}
+		// A credit note cannot be valid without its sale invoice. Fail any
+		// waiting credit note now with an actionable error instead of leaving
+		// it PENDING forever.
+		if _, err := tx.Exec(ctx, `
+UPDATE tax_invoices SET status = 'FAILED', next_attempt_at = NULL,
+last_error = 'SALE_INVOICE_FAILED: retry the sale invoice before the credit note',
+updated_at = $2
+WHERE order_id = $1 AND kind = 'CREDIT_NOTE' AND status = 'PENDING'`,
+			toUUID(inv.OrderID), inv.UpdatedAt); err != nil {
+			return fmt.Errorf("fail dependent credit notes: %w", err)
+		}
 	}
 	return tx.Commit(ctx)
 }
@@ -223,6 +234,17 @@ WHERE id = $1`, toUUID(inv.ID), inv.Attempts, nullableTime(inv.NextAttemptAt),
 		nullString(inv.LastError), inv.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("tax invoice schedule retry: %w", err)
+	}
+	return nil
+}
+
+func (r *TaxInvoiceRepo) Defer(ctx context.Context, inv *domain.TaxInvoice, next time.Time, reason string) error {
+	_, err := r.pool.Exec(ctx, `
+UPDATE tax_invoices SET next_attempt_at = $2, last_error = $3, updated_at = $4
+WHERE id = $1 AND status = 'PENDING'`,
+		toUUID(inv.ID), next, nullString(reason), inv.UpdatedAt)
+	if err != nil {
+		return fmt.Errorf("tax invoice defer: %w", err)
 	}
 	return nil
 }

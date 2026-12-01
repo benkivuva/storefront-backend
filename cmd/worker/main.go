@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	goredis "github.com/redis/go-redis/v9"
 
+	"github.com/benkivuva/storefront-backend/internal/adapter/etims"
 	"github.com/benkivuva/storefront-backend/internal/adapter/mailer"
 	"github.com/benkivuva/storefront-backend/internal/adapter/metrics"
 	"github.com/benkivuva/storefront-backend/internal/adapter/payments"
@@ -35,7 +36,7 @@ func main() {
 
 func run() error {
 	if len(os.Args) < 2 {
-		return fmt.Errorf("usage: worker <relay|consumer-email|cleanup|reaper|reconciler|replay>")
+		return fmt.Errorf("usage: worker <relay|consumer-email|consumer-etims|etims-retry|cleanup|reaper|reconciler|replay>")
 	}
 	role := os.Args[1]
 
@@ -83,6 +84,10 @@ func run() error {
 		err = runReaper(ctx, pool, cfg)
 	case "reconciler":
 		err = runReconciler(ctx, pool, cfg)
+	case "consumer-etims":
+		err = runETIMSConsumer(ctx, pool, rdb, cfg, sigCh)
+	case "etims-retry":
+		err = runETIMSRetry(ctx, pool, rdb, cfg, sigCh)
 	case "replay":
 		err = runReplay(ctx, pool, rdb)
 	default:
@@ -158,6 +163,126 @@ func runEmailConsumer(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Clie
 			if err := consumer.ProcessNextBatch(ctx, 10); err != nil {
 				slog.Error("consumer process batch", "error", err)
 				time.Sleep(1 * time.Second)
+			}
+		}
+	}
+}
+
+func newTaxInvoiceService(pool *pgxpool.Pool, cfg *config.Config) (*service.TaxInvoiceService, error) {
+	provider, err := etims.FromConfig(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("etims provider: %w", err)
+	}
+	svc := service.NewTaxInvoiceService(
+		postgres.NewTaxInvoiceRepo(pool),
+		postgres.NewOrderRepo(pool, idgen.New()),
+		postgres.NewRefundRepo(pool),
+		provider,
+		idgen.New(),
+		clock.New(),
+		service.TaxInvoiceConfig{
+			IssueForAll:       cfg.ETIMSIssueForAll,
+			MaxAttempts:       cfg.ETIMSMaxAttempts,
+			RetryBase:         cfg.ETIMSRetryBase,
+			RetryMax:          cfg.ETIMSRetryMax,
+			PauseAfter:        cfg.ETIMSPauseAfter,
+			CreditWait:        cfg.ETIMSCreditWait,
+			DeliveryItemCode:  cfg.ETIMSDeliveryItemCode,
+			DeliveryTaxClass:  domain.TaxClass(cfg.ETIMSDeliveryTaxClass),
+			DeliveryTaxRateBp: cfg.ETIMSDeliveryTaxRateBp,
+		},
+	)
+	svc.SetObserver(metrics.NewComplianceObserver())
+	svc.SetAuditLog(postgres.NewAuditLog(pool))
+	return svc, nil
+}
+
+// runETIMSConsumer runs one consumer per source stream. Each stream needs its
+// own Redis consumer group; sharing one group across two streams would mix
+// order and refund messages and break the idempotency key.
+func runETIMSConsumer(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, cfg *config.Config, sigCh chan os.Signal) error {
+	metrics.NewServer(postgres.NewOutboxRepo(pool), rdb, ":9091").Start(ctx)
+
+	svc, err := newTaxInvoiceService(pool, cfg)
+	if err != nil {
+		return err
+	}
+	processedRepo := postgres.NewProcessedEventRepo(pool)
+
+	type stream struct{ topic, group string }
+	streams := []stream{
+		{"events:order", "etims-order"},
+		{"events:refund", "etims-refund"},
+	}
+	for _, s := range streams {
+		if err := rdb.XGroupCreateMkStream(ctx, s.topic, s.group, "0").Err(); err != nil &&
+			err.Error() != "BUSYGROUP Consumer Group name already exists" {
+			return fmt.Errorf("create consumer group %s: %w", s.group, err)
+		}
+	}
+
+	slog.Info("eTIMS consumers started", "mode", cfg.ETIMSMode)
+	errCh := make(chan error, len(streams))
+	for _, s := range streams {
+		consumer := service.NewConsumer(s.group, "etims-worker-1",
+			adapterredis.NewStreamReader(rdb, s.topic, "events:dlq"), processedRepo, svc)
+		go func(name string, c *service.Consumer) {
+			for {
+				select {
+				case <-ctx.Done():
+					errCh <- nil
+					return
+				case <-sigCh:
+					errCh <- nil
+					return
+				default:
+					if err := c.ProcessNextBatch(ctx, 10); err != nil {
+						slog.Error("etims consumer batch", "stream", name, "error", err)
+						time.Sleep(time.Second)
+					}
+				}
+			}
+		}(s.topic, consumer)
+	}
+
+	for range streams {
+		if err := <-errCh; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// runETIMSRetry owns backoff and the attempt cap. The consumer acknowledges a
+// message after the row is written, so a KRA outage never becomes a DLQ item.
+func runETIMSRetry(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, cfg *config.Config, sigCh chan os.Signal) error {
+	metrics.NewServer(postgres.NewOutboxRepo(pool), rdb, ":9091").Start(ctx)
+
+	svc, err := newTaxInvoiceService(pool, cfg)
+	if err != nil {
+		return err
+	}
+	observer := metrics.NewComplianceObserver()
+	repo := postgres.NewTaxInvoiceRepo(pool)
+
+	slog.Info("eTIMS retry worker started", "interval", cfg.ETIMSRetryInterval, "batch", cfg.ETIMSBatch)
+	ticker := time.NewTicker(cfg.ETIMSRetryInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-sigCh:
+			return nil
+		case <-ticker.C:
+			if n, err := svc.RetryDue(ctx, cfg.ETIMSBatch); err != nil {
+				slog.Error("etims retry due", "error", err)
+			} else if n > 0 {
+				slog.Info("etims retry attempted", "count", n)
+			}
+			if oldest, err := repo.OldestOpen(ctx); err == nil {
+				observer.SetBacklog(oldest)
 			}
 		}
 	}

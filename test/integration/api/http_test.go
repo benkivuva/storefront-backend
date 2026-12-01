@@ -25,6 +25,7 @@ import (
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
 	"github.com/testcontainers/testcontainers-go/wait"
 
+	etimsmock "github.com/benkivuva/storefront-backend/internal/adapter/etims/mock"
 	"github.com/benkivuva/storefront-backend/internal/adapter/hashingadapter"
 	httpsrv "github.com/benkivuva/storefront-backend/internal/adapter/http"
 	"github.com/benkivuva/storefront-backend/internal/adapter/http/handlers"
@@ -136,13 +137,14 @@ func runTests(m *testing.M) int {
 // ---------- per-test stack ----------
 
 type testServer struct {
-	URL        string
-	Srv        *httptest.Server
-	KS         *pkggjwt.KeySet
-	Pool       *pgxpool.Pool
-	Redis      *goredis.Client
-	PaymentSvc *service.PaymentService
-	RefundSvc  *service.RefundService
+	URL           string
+	Srv           *httptest.Server
+	KS            *pkggjwt.KeySet
+	Pool          *pgxpool.Pool
+	Redis         *goredis.Client
+	PaymentSvc    *service.PaymentService
+	RefundSvc     *service.RefundService
+	TaxInvoiceSvc *service.TaxInvoiceService
 }
 
 type serverOpts struct {
@@ -248,30 +250,43 @@ func newTestServer(t *testing.T, opts serverOpts) *testServer {
 	refundSvc := service.NewRefundService(orderRepo, paymentRepo, refundRepo, registry, gen, clock.New())
 	refundH := handlers.NewRefundHandler(refundSvc)
 	reconcileH := handlers.NewReconciliationHandler(reconciliationRepo)
+	taxProvider := etimsmock.NewProvider()
+	taxInvoiceSvc := service.NewTaxInvoiceService(
+		postgres.NewTaxInvoiceRepo(sharedPool), orderRepo, refundRepo, taxProvider, gen, clock.New(),
+		service.TaxInvoiceConfig{
+			IssueForAll: true, MaxAttempts: 3,
+			RetryBase: time.Millisecond, RetryMax: 2 * time.Millisecond,
+			PauseAfter: time.Hour, CreditWait: time.Millisecond,
+			DeliveryItemCode: "DELIVERY", DeliveryTaxClass: domain.TaxZeroRated,
+		},
+	)
+	taxInvoiceSvc.SetAuditLog(auditLog)
+	taxH := handlers.NewTaxInvoiceHandler(taxInvoiceSvc)
 
 	idemRepo := postgres.NewIdempotencyRepo(sharedPool)
 
 	router := httpsrv.NewPublicRouter(httpsrv.RouterConfig{
-		AuthHandler:      authH,
-		MeHandler:        meH,
-		CatalogHandler:   catalogH,
-		CartHandler:      cartH,
-		CheckoutHandler:  checkoutH,
-		OrderHandler:     orderH,
-		PaymentHandler:   paymentH,
-		RefundHandler:    refundH,
-		ReconcileHandler: reconcileH,
-		IdempotencyRepo:  idemRepo,
-		JWTVerifier:      middleware.NewJWTVerifier(sharedKS),
-		AuthLimiter:      opts.AuthLimiter,
-		AuthFallback:     opts.AuthFallback,
-		GlobalLimiter:    opts.GlobalLimiter,
-		GlobalFallback:   opts.GlobalFallback,
-		TrustedProxies:   trusted,
-		AllowedOrigins:   []string{testOrigin},
-		AuthCapacity:     opts.AuthCapacity,
-		GlobalCapacity:   opts.GlobalCapacity,
-		Prod:             false,
+		AuthHandler:       authH,
+		MeHandler:         meH,
+		CatalogHandler:    catalogH,
+		CartHandler:       cartH,
+		CheckoutHandler:   checkoutH,
+		OrderHandler:      orderH,
+		PaymentHandler:    paymentH,
+		RefundHandler:     refundH,
+		ReconcileHandler:  reconcileH,
+		TaxInvoiceHandler: taxH,
+		IdempotencyRepo:   idemRepo,
+		JWTVerifier:       middleware.NewJWTVerifier(sharedKS),
+		AuthLimiter:       opts.AuthLimiter,
+		AuthFallback:      opts.AuthFallback,
+		GlobalLimiter:     opts.GlobalLimiter,
+		GlobalFallback:    opts.GlobalFallback,
+		TrustedProxies:    trusted,
+		AllowedOrigins:    []string{testOrigin},
+		AuthCapacity:      opts.AuthCapacity,
+		GlobalCapacity:    opts.GlobalCapacity,
+		Prod:              false,
 	})
 
 	srv := httptest.NewServer(router)
@@ -279,6 +294,7 @@ func newTestServer(t *testing.T, opts serverOpts) *testServer {
 	return &testServer{
 		URL: srv.URL, Srv: srv, KS: sharedKS, Pool: sharedPool,
 		Redis: sharedRedis, PaymentSvc: paymentSvc, RefundSvc: refundSvc,
+		TaxInvoiceSvc: taxInvoiceSvc,
 	}
 }
 

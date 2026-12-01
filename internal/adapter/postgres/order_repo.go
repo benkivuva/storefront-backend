@@ -88,17 +88,17 @@ func (r *OrderRepo) GetByID(ctx context.Context, id domain.ID) (*domain.Order, e
 	var (
 		oid, userID, addrID                    pgtype.UUID
 		orderNumber                            int64
-		status, currency                       string
+		status, etimsStatus, currency          string
 		subtotal, deliveryFee, taxMinor, total int64
 		paymentExpiresAt, createdAt, updatedAt time.Time
 	)
 
 	err := r.pool.QueryRow(ctx, `
-SELECT id, order_number, user_id, shipping_address_id, status,
+SELECT id, order_number, user_id, shipping_address_id, status, etims_status,
        subtotal_minor, delivery_fee_minor, tax_minor, total_minor,
        currency, payment_expires_at, created_at, updated_at
 FROM orders WHERE id = $1`, toUUID(id)).Scan(
-		&oid, &orderNumber, &userID, &addrID, &status,
+		&oid, &orderNumber, &userID, &addrID, &status, &etimsStatus,
 		&subtotal, &deliveryFee, &taxMinor, &total,
 		&currency, &paymentExpiresAt, &createdAt, &updatedAt,
 	)
@@ -178,7 +178,7 @@ FROM order_status_history WHERE order_id = $1 ORDER BY id ASC`, toUUID(id))
 
 	return domain.RehydrateOrder(
 		fromUUID(oid), orderNumber, fromUUID(userID), fromUUID(addrID),
-		items, fee, subtotal, taxMinor, total, domain.Status(status),
+		items, fee, subtotal, taxMinor, total, domain.Status(status), etimsStatus,
 		history, paymentExpiresAt, createdAt, updatedAt,
 	), nil
 }

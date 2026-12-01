@@ -227,6 +227,9 @@ type TaxInvoiceRepository interface {
 	MarkFailed(ctx context.Context, inv *TaxInvoice) error
 	ScheduleRetry(ctx context.Context, inv *TaxInvoice) error
 	Pause(ctx context.Context, inv *TaxInvoice) error
+	// Defer postpones a PENDING credit note without incrementing attempts. It
+	// is used while the sale invoice has not issued yet.
+	Defer(ctx context.Context, inv *TaxInvoice, next time.Time, reason string) error
 	ResetForRetry(ctx context.Context, inv *TaxInvoice) error
 	OldestOpen(ctx context.Context) (time.Time, error)
 

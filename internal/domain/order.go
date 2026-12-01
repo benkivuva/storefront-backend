@@ -85,6 +85,7 @@ type Order struct {
 	taxMinor         int64
 	totalMinor       int64
 	status           Status
+	etimsStatus      string
 	history          []StatusChange
 	paymentExpiresAt time.Time
 	createdAt        time.Time
@@ -121,6 +122,7 @@ func NewOrder(
 		taxMinor:         taxTotal,
 		totalMinor:       total,
 		status:           StatusPendingPayment,
+		etimsStatus:      "NOT_REQUIRED",
 		history:          []StatusChange{},
 		paymentExpiresAt: expireAt,
 		createdAt:        at,
@@ -134,6 +136,7 @@ func RehydrateOrder(
 	deliveryFee Money,
 	subtotalMinor, taxMinor, totalMinor int64,
 	status Status,
+	etimsStatus string,
 	history []StatusChange,
 	paymentExpiresAt, createdAt, updatedAt time.Time,
 ) *Order {
@@ -148,6 +151,7 @@ func RehydrateOrder(
 		taxMinor:         taxMinor,
 		totalMinor:       totalMinor,
 		status:           status,
+		etimsStatus:      etimsStatus,
 		history:          append([]StatusChange(nil), history...),
 		paymentExpiresAt: paymentExpiresAt,
 		createdAt:        createdAt,
@@ -178,6 +182,7 @@ func (o *Order) OrderNumber() int64          { return o.orderNumber }
 func (o *Order) UserID() ID                  { return o.userID }
 func (o *Order) AddressID() ID               { return o.addressID }
 func (o *Order) Status() Status              { return o.status }
+func (o *Order) ETIMSStatus() string         { return o.etimsStatus }
 func (o *Order) SubtotalMinor() int64        { return o.subtotalMinor }
 func (o *Order) TaxMinor() int64             { return o.taxMinor }
 func (o *Order) TotalMinor() int64           { return o.totalMinor }

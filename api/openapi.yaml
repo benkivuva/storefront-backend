@@ -132,6 +132,41 @@ components:
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
 
+    TaxInvoice:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        invoice_number: { type: integer, description: Stable internal number reused across provider retries. }
+        order_id: { type: string, format: uuid }
+        refund_id: { type: string, format: uuid }
+        kind: { type: string, enum: [SALE, CREDIT_NOTE] }
+        status: { type: string, enum: [PENDING, ISSUED, FAILED, PAUSED] }
+        currency: { type: string, example: KES }
+        amount_minor: { type: integer, description: Gross, VAT-inclusive minor units. }
+        tax_minor: { type: integer, description: VAT contained in amount_minor. }
+        provider_reference: { type: string }
+        provider_invoice_number: { type: string }
+        receipt_signature: { type: string }
+        qr_payload: { type: string }
+        attempts: { type: integer }
+        next_attempt_at: { type: string, format: date-time }
+        last_error: { type: string }
+        issued_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    OrderTaxInvoice:
+      type: object
+      properties:
+        order_id: { type: string, format: uuid }
+        etims_status:
+          type: string
+          enum: [NOT_REQUIRED, PENDING, ISSUED, FAILED, PAUSED, CREDIT_NOTED]
+        sale: { $ref: '#/components/schemas/TaxInvoice' }
+        credit_notes:
+          type: array
+          items: { $ref: '#/components/schemas/TaxInvoice' }
+
     ReconciliationRun:
       type: object
       properties:
@@ -532,6 +567,94 @@ paths:
                     type: array
                     items: { $ref: '#/components/schemas/ReconciliationRun' }
         '403': { description: Forbidden }
+
+  /api/v1/admin/orders/{id}/tax-invoice:
+    get:
+      summary: Get the sale invoice and credit notes for an order (Admin only)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Order tax invoice
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrderTaxInvoice' }
+        '403': { description: Forbidden }
+        '404': { description: 'TAX_INVOICE_NOT_FOUND' }
+
+  /api/v1/admin/orders/{id}/tax-invoice/retry:
+    post:
+      summary: Re-queue the sale invoice for an order (Admin only)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '202':
+          description: Retry accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaxInvoice' }
+        '403': { description: Forbidden }
+        '404': { description: 'TAX_INVOICE_NOT_FOUND' }
+        '409': { description: 'TAX_INVOICE_ALREADY_ISSUED' }
+
+  /api/v1/admin/tax-invoices:
+    get:
+      summary: List tax invoices with keyset pagination (Admin only)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: query
+          name: status
+          schema: { type: string, enum: [PENDING, ISSUED, FAILED, PAUSED] }
+        - in: query
+          name: kind
+          schema: { type: string, enum: [SALE, CREDIT_NOTE] }
+        - in: query
+          name: cursor
+          schema: { type: string, format: date-time }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        '200':
+          description: Invoice queue, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  invoices:
+                    type: array
+                    items: { $ref: '#/components/schemas/TaxInvoice' }
+                  next_cursor: { type: string, format: date-time }
+        '400': { description: Invalid status, kind, limit, or cursor }
+        '403': { description: Forbidden }
+
+  /api/v1/admin/tax-invoices/{id}/retry:
+    post:
+      summary: Retry a specific sale invoice or credit note (Admin only)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '202':
+          description: Retry accepted or already queued
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaxInvoice' }
+        '403': { description: Forbidden }
+        '404': { description: 'TAX_INVOICE_NOT_FOUND' }
+        '409': { description: 'TAX_INVOICE_ALREADY_ISSUED or TAX_INVOICE_NOT_RETRYABLE' }
 
   /api/v1/webhooks/{provider}:
     post:

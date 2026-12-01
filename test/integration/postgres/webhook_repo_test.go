@@ -53,7 +53,7 @@ func TestWebhookRepo_ProcessWebhookTx_AtomicSuccess(t *testing.T) {
 	order := domain.RehydrateOrder(
 		orderID, 0, userID, domain.ID{},
 		nil, mustTestMoney(t, 0),
-		10000, 0, 10000, domain.StatusPendingPayment,
+		10000, 0, 10000, domain.StatusPendingPayment, "NOT_REQUIRED",
 		nil, now.Add(15*time.Minute), now, now,
 	)
 	_ = payment.MarkSucceeded("txn-wh-1", now)

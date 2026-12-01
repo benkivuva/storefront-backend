@@ -23,26 +23,27 @@ const (
 )
 
 type RouterConfig struct {
-	AuthHandler      *handlers.AuthHandler
-	MeHandler        *handlers.MeHandler
-	CatalogHandler   *handlers.CatalogHandler
-	CartHandler      *handlers.CartHandler
-	CheckoutHandler  *handlers.CheckoutHandler
-	OrderHandler     *handlers.OrderHandler
-	PaymentHandler   *handlers.PaymentHandler
-	RefundHandler    *handlers.RefundHandler
-	ReconcileHandler *handlers.ReconciliationHandler
-	JWTVerifier      middleware.TokenVerifier
-	IdempotencyRepo  domain.IdempotencyRepository
-	AuthLimiter      middleware.RateLimiter
-	AuthFallback     middleware.RateLimiter
-	GlobalLimiter    middleware.RateLimiter
-	GlobalFallback   middleware.RateLimiter
-	TrustedProxies   []netip.Prefix
-	AllowedOrigins   []string
-	AuthCapacity     int
-	GlobalCapacity   int
-	Prod             bool
+	AuthHandler       *handlers.AuthHandler
+	MeHandler         *handlers.MeHandler
+	CatalogHandler    *handlers.CatalogHandler
+	CartHandler       *handlers.CartHandler
+	CheckoutHandler   *handlers.CheckoutHandler
+	OrderHandler      *handlers.OrderHandler
+	PaymentHandler    *handlers.PaymentHandler
+	RefundHandler     *handlers.RefundHandler
+	ReconcileHandler  *handlers.ReconciliationHandler
+	TaxInvoiceHandler *handlers.TaxInvoiceHandler
+	JWTVerifier       middleware.TokenVerifier
+	IdempotencyRepo   domain.IdempotencyRepository
+	AuthLimiter       middleware.RateLimiter
+	AuthFallback      middleware.RateLimiter
+	GlobalLimiter     middleware.RateLimiter
+	GlobalFallback    middleware.RateLimiter
+	TrustedProxies    []netip.Prefix
+	AllowedOrigins    []string
+	AuthCapacity      int
+	GlobalCapacity    int
+	Prod              bool
 }
 
 func NewPublicRouter(cfg RouterConfig) chi.Router {
@@ -210,6 +211,10 @@ func NewPublicRouter(cfg RouterConfig) chi.Router {
 			r.With(middleware.Idempotency(cfg.IdempotencyRepo)).Post("/", cfg.RefundHandler.Create)
 		})
 		r.Get("/reconciliation/runs", cfg.ReconcileHandler.ListRuns)
+		r.Get("/orders/{id}/tax-invoice", cfg.TaxInvoiceHandler.GetByOrder)
+		r.Post("/orders/{id}/tax-invoice/retry", cfg.TaxInvoiceHandler.RetryOrder)
+		r.Get("/tax-invoices", cfg.TaxInvoiceHandler.List)
+		r.Post("/tax-invoices/{id}/retry", cfg.TaxInvoiceHandler.Retry)
 	})
 
 	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
