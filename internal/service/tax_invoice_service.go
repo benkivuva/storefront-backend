@@ -209,8 +209,10 @@ func (s *TaxInvoiceService) EnsureCreditNote(ctx context.Context, refundID domai
 			}
 			return nil, err
 		}
-		inv.MarkFailed(fmt.Sprintf("CREDIT_EXCEEDS_SALE: refund %s has no uncredited balance on order %s; verify the captured payment",
-			refund.ID(), order.ID()), s.clock.Now())
+		if err := inv.MarkFailed(fmt.Sprintf("CREDIT_EXCEEDS_SALE: refund %s has no uncredited balance on order %s; verify the captured payment",
+			refund.ID(), order.ID()), s.clock.Now()); err != nil {
+			return nil, err
+		}
 		if err := s.invoices.MarkFailed(ctx, inv); err != nil {
 			return nil, err
 		}
@@ -378,7 +380,10 @@ func (s *TaxInvoiceService) recordFailure(ctx context.Context, inv *domain.TaxIn
 	case domain.IsRetryable(cause):
 		if s.cfg.PauseAfter > 0 && inv.Attempts+1 >= s.cfg.MaxAttempts {
 			next := now.Add(s.cfg.PauseAfter)
-			inv.MarkPaused(cause.Error(), next, now)
+			if err := inv.MarkPaused(cause.Error(), next, now); err != nil {
+				slog.ErrorContext(ctx, "failed to pause tax invoice in memory", "invoice_id", inv.ID, "error", err)
+				return
+			}
 			if err := s.invoices.Pause(ctx, inv); err != nil {
 				slog.ErrorContext(ctx, "failed to pause tax invoice", "invoice_id", inv.ID, "error", err)
 			}
@@ -388,7 +393,10 @@ func (s *TaxInvoiceService) recordFailure(ctx context.Context, inv *domain.TaxIn
 			return
 		}
 		next := now.Add(s.backoff(inv.Attempts + 1))
-		inv.ScheduleRetry(cause.Error(), next, now)
+		if err := inv.ScheduleRetry(cause.Error(), next, now); err != nil {
+			slog.ErrorContext(ctx, "failed to schedule tax invoice retry in memory", "invoice_id", inv.ID, "error", err)
+			return
+		}
 		if err := s.invoices.ScheduleRetry(ctx, inv); err != nil {
 			slog.ErrorContext(ctx, "failed to schedule tax invoice retry", "invoice_id", inv.ID, "error", err)
 		}
