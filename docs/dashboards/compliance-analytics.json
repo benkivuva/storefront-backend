@@ -1,0 +1,96 @@
+{
+  "uid": "storefront-compliance-analytics",
+  "title": "Storefront Compliance and Analytics",
+  "tags": ["storefront", "etims", "datasync", "analytics"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "1m",
+  "time": { "from": "now-6h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "title": "eTIMS invoices by status",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        { "refId": "A", "expr": "sum by (kind, status) (increase(etims_invoice_total[5m]))" }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "eTIMS backlog age",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        { "refId": "A", "expr": "etims_backlog_age_seconds" },
+        { "refId": "B", "expr": "time() - etims_last_success_timestamp" }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Datasync spool",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        { "refId": "A", "expr": "datasync_unloaded_events" },
+        { "refId": "B", "expr": "datasync_lag_seconds" }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Datasync load outcomes",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        { "refId": "A", "expr": "sum by (event_type, outcome) (rate(datasync_events_total[5m]))" },
+        { "refId": "B", "expr": "sum(rate(datasync_load_failures_total[5m]))" }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Analytics query latency",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "targets": [
+        { "refId": "A", "expr": "histogram_quantile(0.95, sum by (endpoint, le) (rate(analytics_query_duration_seconds_bucket[5m])))" }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Analytics cache hits and circuit state",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "targets": [
+        { "refId": "A", "expr": "sum by (endpoint) (rate(analytics_cache_hits_total[5m]))" },
+        { "refId": "B", "expr": "analytics_circuit_state" }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Analytics bytes billed",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
+      "targets": [
+        { "refId": "A", "expr": "sum by (endpoint) (increase(analytics_bytes_billed_total[1h]))" }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Warehouse data age",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
+      "targets": [
+        { "refId": "A", "expr": "analytics_data_age_seconds" }
+      ]
+    }
+  ]
+}

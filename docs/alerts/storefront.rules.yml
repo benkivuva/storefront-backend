@@ -72,6 +72,112 @@ groups:
           summary: "No cache hits are being recorded"
           runbook: "docs/runbooks/cache.md"
 
+  - name: storefront-compliance-analytics
+    interval: 30s
+    rules:
+      - alert: ETimsBacklogAge
+        expr: etims_backlog_age_seconds > 1800
+        for: 10m
+        labels:
+          severity: warning
+          service: storefront-worker
+        annotations:
+          summary: "eTIMS invoices are waiting too long"
+          description: "The oldest open invoice is {{ $value | humanizeDuration }} old."
+          runbook: "docs/runbooks/etims.md"
+
+      - alert: ETimsBacklogAgeCritical
+        expr: etims_backlog_age_seconds > 7200
+        for: 10m
+        labels:
+          severity: critical
+          service: storefront-worker
+        annotations:
+          summary: "eTIMS compliance backlog is critical"
+          runbook: "docs/runbooks/etims.md"
+
+      - alert: ETimsInvoiceFailureSpike
+        expr: sum(increase(etims_invoice_total{status="FAILED"}[15m])) > 5
+        for: 5m
+        labels:
+          severity: warning
+          service: storefront-worker
+        annotations:
+          summary: "eTIMS invoices are failing permanently"
+          description: "{{ $value }} invoices failed in 15 minutes."
+          runbook: "docs/runbooks/etims.md"
+
+      - alert: ETimsLastSuccessStale
+        expr: time() - etims_last_success_timestamp > 86400
+        for: 30m
+        labels:
+          severity: critical
+          service: storefront-worker
+        annotations:
+          summary: "No eTIMS invoice has issued in 24 hours"
+          runbook: "docs/runbooks/etims.md"
+
+      - alert: DataSyncLag
+        expr: datasync_lag_seconds > 600
+        for: 10m
+        labels:
+          severity: warning
+          service: storefront-worker
+        annotations:
+          summary: "The warehouse spool is lagging"
+          description: "Oldest unloaded row is {{ $value | humanizeDuration }} old."
+          runbook: "docs/runbooks/datasync.md"
+
+      - alert: DataSyncUnloadedBacklog
+        expr: datasync_unloaded_events > 10000 or datasync_lag_seconds > 1800
+        for: 10m
+        labels:
+          severity: critical
+          service: storefront-worker
+        annotations:
+          summary: "The datasync spool is backing up"
+          runbook: "docs/runbooks/datasync.md"
+
+      - alert: DataSyncLoadFailures
+        expr: sum(increase(datasync_load_failures_total[15m])) > 3
+        for: 5m
+        labels:
+          severity: warning
+          service: storefront-worker
+        annotations:
+          summary: "Warehouse load jobs are failing"
+          runbook: "docs/runbooks/datasync.md"
+
+      - alert: AnalyticsQueryCostHigh
+        expr: sum(increase(analytics_bytes_billed_total[1h])) > 10737418240
+        for: 5m
+        labels:
+          severity: warning
+          service: storefront-api
+        annotations:
+          summary: "Analytics queries billed more than 10 GiB in an hour"
+          runbook: "docs/runbooks/analytics.md"
+
+      - alert: AnalyticsCircuitOpen
+        expr: analytics_circuit_state == 2
+        for: 5m
+        labels:
+          severity: warning
+          service: storefront-api
+        annotations:
+          summary: "Analytics circuit breaker is open for {{ $labels.endpoint }}"
+          runbook: "docs/runbooks/analytics.md"
+
+      - alert: AnalyticsDataStale
+        expr: analytics_data_age_seconds > 172800
+        for: 30m
+        labels:
+          severity: warning
+          service: storefront-api
+        annotations:
+          summary: "Warehouse marts are more than 48 hours old"
+          runbook: "docs/runbooks/analytics.md"
+
   - name: storefront-payments
     interval: 30s
     rules:
