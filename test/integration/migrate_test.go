@@ -40,6 +40,7 @@ func TestMigrations_RoundTrip(t *testing.T) {
 
 	wantTables := []string{
 		"addresses",
+		"analytics_events",
 		"audit_log",
 		"cart_items",
 		"carts",
@@ -56,6 +57,7 @@ func TestMigrations_RoundTrip(t *testing.T) {
 		"payments",
 		"processed_events",
 		"products",
+		"reconciliation_runs",
 		"refresh_tokens",
 		"refunds",
 		"stock_movements",

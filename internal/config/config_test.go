@@ -351,3 +351,24 @@ func TestIsEnvironment(t *testing.T) {
 		t.Errorf("env helpers wrong for staging")
 	}
 }
+
+func TestReadyDetailsReportsModesWithoutExternalCalls(t *testing.T) {
+	c := &Config{
+		PaymentMode:   "sandbox",
+		DarajaMode:    "live",
+		ETIMSMode:     "sandbox",
+		AnalyticsMode: "sandbox",
+		DataSyncMode:  "sandbox",
+	}
+	details := c.ReadyDetails()
+	if details["etims_mode"] != "sandbox" || details["analytics_mode"] != "sandbox" || details["datasync_mode"] != "sandbox" {
+		t.Fatalf("compliance modes = %+v", details)
+	}
+	payments, ok := details["payments"].(map[string]string)
+	if !ok {
+		t.Fatalf("payments type = %T", details["payments"])
+	}
+	if payments["paystack"] != "sandbox" || payments["mpesa_daraja"] != "live" {
+		t.Fatalf("payment modes = %+v", payments)
+	}
+}

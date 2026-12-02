@@ -33,6 +33,7 @@ type RouterConfig struct {
 	RefundHandler     *handlers.RefundHandler
 	ReconcileHandler  *handlers.ReconciliationHandler
 	TaxInvoiceHandler *handlers.TaxInvoiceHandler
+	AnalyticsHandler  *handlers.AnalyticsHandler
 	JWTVerifier       middleware.TokenVerifier
 	IdempotencyRepo   domain.IdempotencyRepository
 	AuthLimiter       middleware.RateLimiter
@@ -215,6 +216,9 @@ func NewPublicRouter(cfg RouterConfig) chi.Router {
 		r.Post("/orders/{id}/tax-invoice/retry", cfg.TaxInvoiceHandler.RetryOrder)
 		r.Get("/tax-invoices", cfg.TaxInvoiceHandler.List)
 		r.Post("/tax-invoices/{id}/retry", cfg.TaxInvoiceHandler.Retry)
+		r.Get("/analytics/sales", cfg.AnalyticsHandler.Sales)
+		r.Get("/analytics/customers/top", cfg.AnalyticsHandler.TopCustomers)
+		r.Get("/analytics/products/top", cfg.AnalyticsHandler.TopProducts)
 	})
 
 	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {

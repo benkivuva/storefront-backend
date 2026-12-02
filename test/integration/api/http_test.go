@@ -25,6 +25,7 @@ import (
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
 	"github.com/testcontainers/testcontainers-go/wait"
 
+	"github.com/benkivuva/storefront-backend/internal/adapter/bigquery"
 	etimsmock "github.com/benkivuva/storefront-backend/internal/adapter/etims/mock"
 	"github.com/benkivuva/storefront-backend/internal/adapter/hashingadapter"
 	httpsrv "github.com/benkivuva/storefront-backend/internal/adapter/http"
@@ -145,6 +146,8 @@ type testServer struct {
 	PaymentSvc    *service.PaymentService
 	RefundSvc     *service.RefundService
 	TaxInvoiceSvc *service.TaxInvoiceService
+	AnalyticsSvc  *service.AnalyticsService
+	AnalyticsRead *bigquery.MockReader
 }
 
 type serverOpts struct {
@@ -263,6 +266,14 @@ func newTestServer(t *testing.T, opts serverOpts) *testServer {
 	taxInvoiceSvc.SetAuditLog(auditLog)
 	taxH := handlers.NewTaxInvoiceHandler(taxInvoiceSvc)
 
+	analyticsReader := bigquery.NewMockReader()
+	analyticsCache := newTestAnalyticsCache()
+	analyticsSvc := service.NewAnalyticsService(analyticsReader, analyticsCache, clock.New(), service.AnalyticsConfig{
+		Currency: "KES", CacheTTL: time.Minute, Timeout: time.Second,
+		CircuitFailures: 3, CircuitCooldown: 500 * time.Millisecond,
+	})
+	analyticsH := handlers.NewAnalyticsHandler(analyticsSvc)
+
 	idemRepo := postgres.NewIdempotencyRepo(sharedPool)
 
 	router := httpsrv.NewPublicRouter(httpsrv.RouterConfig{
@@ -276,6 +287,7 @@ func newTestServer(t *testing.T, opts serverOpts) *testServer {
 		RefundHandler:     refundH,
 		ReconcileHandler:  reconcileH,
 		TaxInvoiceHandler: taxH,
+		AnalyticsHandler:  analyticsH,
 		IdempotencyRepo:   idemRepo,
 		JWTVerifier:       middleware.NewJWTVerifier(sharedKS),
 		AuthLimiter:       opts.AuthLimiter,
@@ -294,8 +306,31 @@ func newTestServer(t *testing.T, opts serverOpts) *testServer {
 	return &testServer{
 		URL: srv.URL, Srv: srv, KS: sharedKS, Pool: sharedPool,
 		Redis: sharedRedis, PaymentSvc: paymentSvc, RefundSvc: refundSvc,
-		TaxInvoiceSvc: taxInvoiceSvc,
+		TaxInvoiceSvc: taxInvoiceSvc, AnalyticsSvc: analyticsSvc, AnalyticsRead: analyticsReader,
 	}
+}
+
+type testAnalyticsCache struct {
+	mu sync.Mutex
+	m  map[string][]byte
+}
+
+func newTestAnalyticsCache() *testAnalyticsCache {
+	return &testAnalyticsCache{m: map[string][]byte{}}
+}
+
+func (c *testAnalyticsCache) Get(_ context.Context, key string) ([]byte, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	value, ok := c.m[key]
+	return value, ok, nil
+}
+
+func (c *testAnalyticsCache) Set(_ context.Context, key string, value []byte, _ time.Duration) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.m[key] = value
+	return nil
 }
 
 type bridgeLimiter struct {

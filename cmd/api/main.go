@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	goredis "github.com/redis/go-redis/v9"
 
+	"github.com/benkivuva/storefront-backend/internal/adapter/bigquery"
 	"github.com/benkivuva/storefront-backend/internal/adapter/etims"
 	"github.com/benkivuva/storefront-backend/internal/adapter/hashingadapter"
 	httpsrv "github.com/benkivuva/storefront-backend/internal/adapter/http"
@@ -215,6 +216,27 @@ func run() error {
 	taxInvoiceSvc.SetAuditLog(auditLog)
 	// ---
 
+	// --- Sprint 8: admin analytics reads ---
+	analyticsReader, err := bigquery.ReaderFromConfig(ctx, cfg)
+	if err != nil {
+		return fmt.Errorf("analytics reader: %w", err)
+	}
+	analyticsSvc := service.NewAnalyticsService(
+		analyticsReader,
+		adapterredis.NewAnalyticsCache(cacheClient, "storefront"),
+		clk,
+		service.AnalyticsConfig{
+			Currency:        cfg.AnalyticsCurrency,
+			CacheTTL:        cfg.AnalyticsCacheTTL,
+			Timeout:         cfg.AnalyticsTimeout,
+			CircuitFailures: cfg.AnalyticsCircuitFailures,
+			CircuitCooldown: cfg.AnalyticsCircuitCooldown,
+			MaxBytesBilled:  cfg.BigQueryMaxBytesBilled,
+		},
+	)
+	analyticsSvc.SetObserver(metrics.NewAnalyticsObserver())
+	// ---
+
 	authHandler := handlers.NewAuthHandler(authSvc, trustedProxies, cfg.JWTRefreshTTL, cfg.CookieSecure())
 	meHandler := handlers.NewMeHandler(authSvc)
 	catalogHandler := handlers.NewCatalogHandler(catalogSvc)
@@ -225,17 +247,10 @@ func run() error {
 	refundHandler := handlers.NewRefundHandler(refundSvc)
 	reconcileHandler := handlers.NewReconciliationHandler(reconciliationRepo)
 	taxInvoiceHandler := handlers.NewTaxInvoiceHandler(taxInvoiceSvc)
+	analyticsHandler := handlers.NewAnalyticsHandler(analyticsSvc)
 
 	ready := httpsrv.NewReady()
-	ready.SetDetails(func() map[string]any {
-		return map[string]any{
-			"payments": map[string]string{
-				"paystack":     cfg.EffectivePaymentMode("paystack"),
-				"mpesa_daraja": cfg.EffectivePaymentMode("mpesa_daraja"),
-			},
-			"etims_mode": cfg.ETIMSMode,
-		}
-	})
+	ready.SetDetails(cfg.ReadyDetails)
 	publicRouter := httpsrv.NewPublicRouter(httpsrv.RouterConfig{
 		AuthHandler:       authHandler,
 		MeHandler:         meHandler,
@@ -247,6 +262,7 @@ func run() error {
 		RefundHandler:     refundHandler,
 		ReconcileHandler:  reconcileHandler,
 		TaxInvoiceHandler: taxInvoiceHandler,
+		AnalyticsHandler:  analyticsHandler,
 		JWTVerifier:       middleware.NewJWTVerifier(ks),
 		IdempotencyRepo:   idemRepo,
 		AuthLimiter:       rateLimiterAdapter{inner: authRedisLimiter},

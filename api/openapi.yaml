@@ -142,7 +142,7 @@ components:
         kind: { type: string, enum: [SALE, CREDIT_NOTE] }
         status: { type: string, enum: [PENDING, ISSUED, FAILED, PAUSED] }
         currency: { type: string, example: KES }
-        amount_minor: { type: integer, description: Gross, VAT-inclusive minor units. }
+        amount_minor: { type: integer, description: Gross amount in VAT-inclusive minor units }
         tax_minor: { type: integer, description: VAT contained in amount_minor. }
         provider_reference: { type: string }
         provider_invoice_number: { type: string }
@@ -166,6 +166,73 @@ components:
         credit_notes:
           type: array
           items: { $ref: '#/components/schemas/TaxInvoice' }
+
+    SalesPoint:
+      type: object
+      properties:
+        date: { type: string, format: date }
+        orders_count: { type: integer }
+        gross_minor: { type: integer }
+        tax_minor: { type: integer }
+        refunds_minor: { type: integer }
+        net_minor: { type: integer }
+        currency: { type: string }
+
+    TopCustomer:
+      type: object
+      properties:
+        user_id: { type: string, format: uuid, description: Pseudonymous customer key; never an email or phone. }
+        orders_count: { type: integer }
+        gross_minor: { type: integer }
+        currency: { type: string }
+
+    TopProduct:
+      type: object
+      properties:
+        product_id: { type: string, format: uuid }
+        sku: { type: string }
+        name: { type: string }
+        units: { type: integer }
+        gross_minor: { type: integer }
+        currency: { type: string }
+
+    AnalyticsSalesResponse:
+      type: object
+      properties:
+        range: { type: string, enum: [1d, 7d, 30d, 90d] }
+        currency: { type: string }
+        data_as_of: { type: string, format: date-time }
+        generated_at: { type: string, format: date-time }
+        cached: { type: boolean }
+        points:
+          type: array
+          items: { $ref: '#/components/schemas/SalesPoint' }
+
+    AnalyticsTopCustomersResponse:
+      type: object
+      properties:
+        range: { type: string, enum: [1d, 7d, 30d, 90d] }
+        currency: { type: string }
+        limit: { type: integer }
+        data_as_of: { type: string, format: date-time }
+        generated_at: { type: string, format: date-time }
+        cached: { type: boolean }
+        customers:
+          type: array
+          items: { $ref: '#/components/schemas/TopCustomer' }
+
+    AnalyticsTopProductsResponse:
+      type: object
+      properties:
+        range: { type: string, enum: [1d, 7d, 30d, 90d] }
+        currency: { type: string }
+        limit: { type: integer }
+        data_as_of: { type: string, format: date-time }
+        generated_at: { type: string, format: date-time }
+        cached: { type: boolean }
+        products:
+          type: array
+          items: { $ref: '#/components/schemas/TopProduct' }
 
     ReconciliationRun:
       type: object
@@ -634,7 +701,7 @@ paths:
                     type: array
                     items: { $ref: '#/components/schemas/TaxInvoice' }
                   next_cursor: { type: string, format: date-time }
-        '400': { description: Invalid status, kind, limit, or cursor }
+        '400': { description: Invalid status kind limit or cursor }
         '403': { description: Forbidden }
 
   /api/v1/admin/tax-invoices/{id}/retry:
@@ -655,6 +722,70 @@ paths:
         '403': { description: Forbidden }
         '404': { description: 'TAX_INVOICE_NOT_FOUND' }
         '409': { description: 'TAX_INVOICE_ALREADY_ISSUED or TAX_INVOICE_NOT_RETRYABLE' }
+
+  /api/v1/admin/analytics/sales:
+    get:
+      summary: Daily sales, tax, and refund metrics from marts (Admin only)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: query
+          name: range
+          schema: { type: string, enum: [1d, 7d, 30d, 90d], default: 7d }
+      responses:
+        '200':
+          description: Sales series, newest warehouse watermark
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AnalyticsSalesResponse' }
+        '400': { description: 'ANALYTICS_RANGE_INVALID' }
+        '403': { description: Forbidden }
+        '503':
+          description: 'ANALYTICS_UNAVAILABLE (circuit open, timeout, or warehouse failure)'
+          headers:
+            Retry-After:
+              schema: { type: integer }
+
+  /api/v1/admin/analytics/customers/top:
+    get:
+      summary: Top customers by spend (Admin only)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: query
+          name: range
+          schema: { type: string, enum: [1d, 7d, 30d, 90d], default: 30d }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 50, default: 10 }
+      responses:
+        '200':
+          description: Top customers by pseudonymous user ID
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AnalyticsTopCustomersResponse' }
+        '400': { description: 'ANALYTICS_RANGE_INVALID or ANALYTICS_LIMIT_INVALID' }
+        '403': { description: Forbidden }
+        '503': { description: 'ANALYTICS_UNAVAILABLE' }
+
+  /api/v1/admin/analytics/products/top:
+    get:
+      summary: Top products by units and gross (Admin only)
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: query
+          name: range
+          schema: { type: string, enum: [1d, 7d, 30d, 90d], default: 30d }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 50, default: 10 }
+      responses:
+        '200':
+          description: Top products
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AnalyticsTopProductsResponse' }
+        '400': { description: 'ANALYTICS_RANGE_INVALID or ANALYTICS_LIMIT_INVALID' }
+        '403': { description: Forbidden }
+        '503': { description: 'ANALYTICS_UNAVAILABLE' }
 
   /api/v1/webhooks/{provider}:
     post:

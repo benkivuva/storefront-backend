@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	goredis "github.com/redis/go-redis/v9"
 
+	"github.com/benkivuva/storefront-backend/internal/adapter/bigquery"
 	"github.com/benkivuva/storefront-backend/internal/adapter/etims"
 	"github.com/benkivuva/storefront-backend/internal/adapter/mailer"
 	"github.com/benkivuva/storefront-backend/internal/adapter/metrics"
@@ -36,7 +37,7 @@ func main() {
 
 func run() error {
 	if len(os.Args) < 2 {
-		return fmt.Errorf("usage: worker <relay|consumer-email|consumer-etims|etims-retry|cleanup|reaper|reconciler|replay>")
+		return fmt.Errorf("usage: worker <relay|consumer-email|consumer-etims|etims-retry|consumer-datasync|datasync-loader|datasync-retry|cleanup|reaper|reconciler|replay>")
 	}
 	role := os.Args[1]
 
@@ -79,7 +80,7 @@ func run() error {
 	case "consumer-email":
 		err = runEmailConsumer(ctx, pool, rdb, sigCh)
 	case "cleanup":
-		err = runCleanup(ctx, pool)
+		err = runCleanup(ctx, pool, cfg)
 	case "reaper":
 		err = runReaper(ctx, pool, cfg)
 	case "reconciler":
@@ -88,6 +89,12 @@ func run() error {
 		err = runETIMSConsumer(ctx, pool, rdb, cfg, sigCh)
 	case "etims-retry":
 		err = runETIMSRetry(ctx, pool, rdb, cfg, sigCh)
+	case "consumer-datasync":
+		err = runDataSyncConsumer(ctx, pool, rdb, cfg, sigCh)
+	case "datasync-loader":
+		err = runDataSyncLoader(ctx, pool, cfg, sigCh)
+	case "datasync-retry":
+		err = runDataSyncRetry(ctx, pool)
 	case "replay":
 		err = runReplay(ctx, pool, rdb)
 	default:
@@ -288,7 +295,7 @@ func runETIMSRetry(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client,
 	}
 }
 
-func runCleanup(ctx context.Context, pool *pgxpool.Pool) error {
+func runCleanup(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config) error {
 	outboxRepo := postgres.NewOutboxRepo(pool)
 	cutoff := time.Now().Add(-7 * 24 * time.Hour)
 
@@ -298,7 +305,128 @@ func runCleanup(ctx context.Context, pool *pgxpool.Pool) error {
 		return fmt.Errorf("cleanup outbox: %w", err)
 	}
 
-	slog.Info("outbox cleanup complete", "rows_deleted", deleted)
+	analyticsRepo := postgres.NewAnalyticsEventRepo(pool)
+	analyticsCutoff := time.Now().Add(-cfg.DataSyncRetention)
+	spoolDeleted, err := analyticsRepo.DeleteLoadedBefore(ctx, analyticsCutoff)
+	if err != nil {
+		return fmt.Errorf("cleanup analytics spool: %w", err)
+	}
+
+	slog.Info("cleanup complete", "outbox_rows_deleted", deleted,
+		"analytics_rows_deleted", spoolDeleted, "analytics_cutoff", analyticsCutoff)
+	return nil
+}
+
+// runDataSyncConsumer writes allowlisted events to the durable spool. Each
+// source stream has its own consumer group and reader.
+func runDataSyncConsumer(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client, cfg *config.Config, sigCh chan os.Signal) error {
+	metrics.NewServer(postgres.NewOutboxRepo(pool), rdb, ":9091").Start(ctx)
+
+	repo := postgres.NewAnalyticsEventRepo(pool)
+	handler := service.NewDataSyncHandler(repo, clock.New())
+	processedRepo := postgres.NewProcessedEventRepo(pool)
+
+	streams := cfg.DataSyncStreamNames()
+	for _, name := range streams {
+		group := "datasync-" + name
+		if err := rdb.XGroupCreateMkStream(ctx, "events:"+name, group, "0").Err(); err != nil &&
+			err.Error() != "BUSYGROUP Consumer Group name already exists" {
+			return fmt.Errorf("create consumer group %s: %w", group, err)
+		}
+	}
+
+	slog.Info("datasync consumers started", "mode", cfg.DataSyncMode, "streams", streams)
+	errCh := make(chan error, len(streams))
+	for _, name := range streams {
+		group := "datasync-" + name
+		consumer := service.NewConsumer(group, "datasync-worker-1",
+			adapterredis.NewStreamReader(rdb, "events:"+name, "events:dlq"), processedRepo, handler)
+		go func(stream string, c *service.Consumer) {
+			for {
+				select {
+				case <-ctx.Done():
+					errCh <- nil
+					return
+				case <-sigCh:
+					errCh <- nil
+					return
+				default:
+					if err := c.ProcessNextBatch(ctx, 20); err != nil {
+						slog.Error("datasync consumer batch", "stream", stream, "error", err)
+						time.Sleep(time.Second)
+					}
+				}
+			}
+		}(name, consumer)
+	}
+	for range streams {
+		if err := <-errCh; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func runDataSyncLoader(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, sigCh chan os.Signal) error {
+	loader, err := bigquery.FromConfig(cfg)
+	if err != nil {
+		return fmt.Errorf("datasync loader: %w", err)
+	}
+	svc := service.NewDataSyncLoader(
+		postgres.NewAnalyticsEventRepo(pool), loader, clock.New(),
+		service.DataSyncConfig{
+			BatchSize: cfg.DataSyncBatchSize, MaxAttempts: cfg.DataSyncMaxAttempts,
+			RetryBase: 30 * time.Second, RetryMax: 30 * time.Minute,
+		},
+	)
+	svc.SetObserver(metrics.NewAnalyticsObserver())
+
+	slog.Info("datasync loader started", "mode", cfg.DataSyncMode,
+		"batch", cfg.DataSyncBatchSize, "interval", cfg.DataSyncFlushInterval)
+	ticker := time.NewTicker(cfg.DataSyncFlushInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-sigCh:
+			return nil
+		case <-ticker.C:
+			n, err := svc.LoadOnce(ctx)
+			if err != nil {
+				slog.Error("datasync load", "rows", n, "error", err)
+			} else if n > 0 {
+				slog.Info("datasync load complete", "rows", n)
+			}
+			_, _, _ = svc.Backlog(ctx)
+		}
+	}
+}
+
+func runDataSyncRetry(ctx context.Context, pool *pgxpool.Pool) error {
+	fs := flag.NewFlagSet("datasync-retry", flag.ExitOnError)
+	fromFlag := fs.String("from", "", "start of the dead-row window (RFC3339)")
+	toFlag := fs.String("to", "", "end of the dead-row window (RFC3339)")
+	if err := fs.Parse(os.Args[2:]); err != nil {
+		return fmt.Errorf("parse flags: %w", err)
+	}
+	if *fromFlag == "" || *toFlag == "" {
+		return fmt.Errorf("usage: worker datasync-retry --from=<RFC3339> --to=<RFC3339>")
+	}
+	from, err := time.Parse(time.RFC3339, *fromFlag)
+	if err != nil {
+		return fmt.Errorf("parse --from: %w", err)
+	}
+	to, err := time.Parse(time.RFC3339, *toFlag)
+	if err != nil {
+		return fmt.Errorf("parse --to: %w", err)
+	}
+	n, err := postgres.NewAnalyticsEventRepo(pool).ResetDead(ctx, from, to)
+	if err != nil {
+		return err
+	}
+	slog.Info("datasync dead rows reset", "rows", n, "from", from, "to", to)
 	return nil
 }
 

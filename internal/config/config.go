@@ -124,6 +124,27 @@ type Config struct {
 	ETIMSDeliveryTaxClass  string        `env:"ETIMS_DELIVERY_TAX_CLASS" envDefault:"ZERO_RATED"`
 	ETIMSDeliveryTaxRateBp int           `env:"ETIMS_DELIVERY_TAX_RATE_BP" envDefault:"0"`
 	ETIMSLiveSignoff       bool          `env:"ETIMS_LIVE_SIGNOFF"     envDefault:"false"`
+
+	// Analytics reads. The API service account is read-only on marts.
+	AnalyticsMode            string        `env:"ANALYTICS_MODE"             envDefault:"mock"`
+	AnalyticsTimeout         time.Duration `env:"ANALYTICS_TIMEOUT"          envDefault:"5s"`
+	AnalyticsCacheTTL        time.Duration `env:"ANALYTICS_CACHE_TTL"        envDefault:"5m"`
+	AnalyticsCurrency        string        `env:"ANALYTICS_CURRENCY"         envDefault:"KES"`
+	AnalyticsCircuitFailures int           `env:"ANALYTICS_CIRCUIT_FAILURES" envDefault:"5"`
+	AnalyticsCircuitCooldown time.Duration `env:"ANALYTICS_CIRCUIT_COOLDOWN" envDefault:"30s"`
+	BigQueryProject          string        `env:"BIGQUERY_PROJECT"`
+	BigQueryMartsDataset     string        `env:"BIGQUERY_MARTS_DATASET"     envDefault:"marts"`
+	BigQueryLocation         string        `env:"BIGQUERY_LOCATION"          envDefault:"EU"`
+	BigQueryMaxBytesBilled   int64         `env:"BIGQUERY_MAX_BYTES_BILLED"  envDefault:"1073741824"`
+
+	// Datasync writes. The worker service account is write-only on raw.
+	DataSyncMode          string        `env:"DATASYNC_MODE"          envDefault:"mock"`
+	BigQueryRawDataset    string        `env:"BIGQUERY_RAW_DATASET"   envDefault:"raw"`
+	DataSyncBatchSize     int           `env:"DATASYNC_BATCH_SIZE"     envDefault:"500"`
+	DataSyncFlushInterval time.Duration `env:"DATASYNC_FLUSH_INTERVAL" envDefault:"2m"`
+	DataSyncMaxAttempts   int           `env:"DATASYNC_MAX_ATTEMPTS"   envDefault:"5"`
+	DataSyncRetention     time.Duration `env:"DATASYNC_RETENTION"      envDefault:"720h"`
+	DataSyncStreams       string        `env:"DATASYNC_STREAMS"        envDefault:"order,product,payment,refund"`
 }
 
 func Load() (*Config, error) {
@@ -257,6 +278,85 @@ func (c *Config) validateETIMS() error {
 		return fmt.Errorf("ETIMS_TAX_CODE_STANDARD, ETIMS_TAX_CODE_ZERO, and ETIMS_TAX_CODE_EXEMPT are required")
 	}
 	return nil
+}
+
+func (c *Config) validateAnalytics() error {
+	for name, mode := range map[string]string{
+		"ANALYTICS_MODE": c.AnalyticsMode,
+		"DATASYNC_MODE":  c.DataSyncMode,
+	} {
+		switch mode {
+		case "mock", "sandbox", "live":
+		default:
+			return fmt.Errorf("%s must be mock|sandbox|live, got %q", name, mode)
+		}
+		if c.IsProduction() && mode == "mock" {
+			return fmt.Errorf("%s=mock is forbidden when ENV=production", name)
+		}
+	}
+	if c.AnalyticsMode != "mock" && c.BigQueryProject == "" {
+		return fmt.Errorf("ANALYTICS_MODE=%s requires BIGQUERY_PROJECT", c.AnalyticsMode)
+	}
+	if c.DataSyncMode != "mock" {
+		if c.BigQueryProject == "" {
+			return fmt.Errorf("DATASYNC_MODE=%s requires BIGQUERY_PROJECT", c.DataSyncMode)
+		}
+		if c.BigQueryRawDataset == "" {
+			return fmt.Errorf("DATASYNC_MODE=%s requires BIGQUERY_RAW_DATASET", c.DataSyncMode)
+		}
+	}
+	if c.AnalyticsTimeout <= 0 || c.AnalyticsCacheTTL <= 0 || c.AnalyticsCircuitCooldown <= 0 {
+		return fmt.Errorf("ANALYTICS_TIMEOUT, ANALYTICS_CACHE_TTL, and ANALYTICS_CIRCUIT_COOLDOWN must be positive")
+	}
+	if c.AnalyticsCircuitFailures <= 0 {
+		return fmt.Errorf("ANALYTICS_CIRCUIT_FAILURES must be positive")
+	}
+	if c.BigQueryMaxBytesBilled <= 0 {
+		return fmt.Errorf("BIGQUERY_MAX_BYTES_BILLED must be positive")
+	}
+	if c.AnalyticsCurrency == "" {
+		return fmt.Errorf("ANALYTICS_CURRENCY is required")
+	}
+	if c.DataSyncBatchSize <= 0 || c.DataSyncMaxAttempts <= 0 {
+		return fmt.Errorf("DATASYNC_BATCH_SIZE and DATASYNC_MAX_ATTEMPTS must be positive")
+	}
+	if c.DataSyncFlushInterval <= 0 || c.DataSyncRetention <= 0 {
+		return fmt.Errorf("DATASYNC_FLUSH_INTERVAL and DATASYNC_RETENTION must be positive")
+	}
+	if len(c.DataSyncStreamNames()) == 0 {
+		return fmt.Errorf("DATASYNC_STREAMS must name at least one stream")
+	}
+	return nil
+}
+
+// DataSyncStreamNames parses DATASYNC_STREAMS into the Redis stream suffixes
+// it consumes. Duplicates and blanks are ignored.
+func (c *Config) DataSyncStreamNames() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, raw := range strings.Split(c.DataSyncStreams, ",") {
+		name := strings.TrimSpace(raw)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
+}
+
+// ReadyDetails is the non-sensitive mode projection exposed by /readyz. It
+// only reads configuration, so readiness never calls KRA or BigQuery.
+func (c *Config) ReadyDetails() map[string]any {
+	return map[string]any{
+		"payments": map[string]string{
+			"paystack":     c.EffectivePaymentMode("paystack"),
+			"mpesa_daraja": c.EffectivePaymentMode("mpesa_daraja"),
+		},
+		"etims_mode":     c.ETIMSMode,
+		"analytics_mode": c.AnalyticsMode,
+		"datasync_mode":  c.DataSyncMode,
+	}
 }
 
 func (c *Config) validateAutoPayments() error {
@@ -412,6 +512,9 @@ func (c *Config) validate() error {
 		return fmt.Errorf("REFUND_MAX_AGE must be non-negative")
 	}
 	if err := c.validateETIMS(); err != nil {
+		return err
+	}
+	if err := c.validateAnalytics(); err != nil {
 		return err
 	}
 	if c.IsStaging() || c.IsProduction() {
