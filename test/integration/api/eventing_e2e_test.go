@@ -30,7 +30,16 @@ func TestE2E_EventingPipeline(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	err := s.Redis.XGroupCreateMkStream(ctx, "events:order", "e2e-group", "0").Err()
+	// Quiesce events left pending by earlier tests. The outbox relay below
+	// publishes every pending row, and this test asserts on exactly one delivery.
+	if _, err := s.Pool.Exec(ctx,
+		`UPDATE outbox_events SET status = 'published', published_at = now() WHERE status = 'pending'`); err != nil {
+		t.Fatalf("quiesce outbox: %v", err)
+	}
+
+	// Start at the tail: the shared Redis instance may already hold events from
+	// earlier tests, and this test asserts on exactly one delivery.
+	err := s.Redis.XGroupCreateMkStream(ctx, "events:order", "e2e-group", "$").Err()
 	if err != nil && !strings.Contains(err.Error(), "BUSYGROUP") {
 		t.Fatalf("create consumer group: %v", err)
 	}
