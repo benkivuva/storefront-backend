@@ -76,9 +76,27 @@ Replayed events re-spool without duplicating, because the spool is keyed by
 
 ## Retention
 
-`worker cleanup` deletes loaded rows older than `DATASYNC_RETENTION`
-(default 30 days). It never deletes unloaded or dead rows. If the spool grows
-unexpectedly, check the loader before changing retention.
+`worker cleanup` runs five bounded retention jobs plus the analytics spool
+cleanup. Every job deletes in `RETENTION_BATCH_SIZE` (default 1000) batches and
+stops after `RETENTION_MAX_BATCHES` (default 100), so a large backlog is drained
+over several nights instead of one long transaction.
+
+| Variable | Default | Table / predicate |
+| --- | --- | --- |
+| `RETENTION_OUTBOX` | `168h` | `outbox_events`, published only |
+| `RETENTION_PROCESSED_EVENTS` | `336h` | `processed_events` |
+| `RETENTION_WEBHOOK_EVENTS` | `2160h` | `payment_webhook_events`, processed only |
+| `RETENTION_IDEMPOTENCY` | `48h` | `idempotency_keys` |
+| `RETENTION_REFRESH_TOKENS` | `720h` | `refresh_tokens`, expired or revoked only |
+| `RETENTION_BATCH_SIZE` | `1000` | Rows per delete |
+| `RETENTION_MAX_BATCHES` | `100` | Per-run cap per table |
+
+The analytics spool still uses `DATASYNC_RETENTION` (default 30 days) and
+deletes loaded rows only. Unpublished outbox rows, unloaded/dead spool rows,
+and open tax invoices are never deleted. Alert on a stale
+`retention_last_success_timestamp` or rising `retention_failures_total`.
+
+If the spool grows unexpectedly, check the loader before changing retention.
 
 ## Schema drift
 

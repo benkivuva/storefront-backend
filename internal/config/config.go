@@ -145,6 +145,16 @@ type Config struct {
 	DataSyncMaxAttempts   int           `env:"DATASYNC_MAX_ATTEMPTS"   envDefault:"5"`
 	DataSyncRetention     time.Duration `env:"DATASYNC_RETENTION"      envDefault:"720h"`
 	DataSyncStreams       string        `env:"DATASYNC_STREAMS"        envDefault:"order,product,payment,refund"`
+
+	// Retention windows for the nightly cleanup job. Batches bound the work
+	// per run; a backlog larger than BatchSize*MaxBatches resumes next run.
+	RetentionOutbox          time.Duration `env:"RETENTION_OUTBOX"           envDefault:"168h"`
+	RetentionProcessedEvents time.Duration `env:"RETENTION_PROCESSED_EVENTS" envDefault:"336h"`
+	RetentionWebhookEvents   time.Duration `env:"RETENTION_WEBHOOK_EVENTS"   envDefault:"2160h"`
+	RetentionIdempotency     time.Duration `env:"RETENTION_IDEMPOTENCY"      envDefault:"48h"`
+	RetentionRefreshTokens   time.Duration `env:"RETENTION_REFRESH_TOKENS"   envDefault:"720h"`
+	RetentionBatchSize       int           `env:"RETENTION_BATCH_SIZE"       envDefault:"1000"`
+	RetentionMaxBatches      int           `env:"RETENTION_MAX_BATCHES"      envDefault:"100"`
 }
 
 func Load() (*Config, error) {
@@ -325,6 +335,14 @@ func (c *Config) validateAnalytics() error {
 	}
 	if len(c.DataSyncStreamNames()) == 0 {
 		return fmt.Errorf("DATASYNC_STREAMS must name at least one stream")
+	}
+	if c.RetentionOutbox <= 0 || c.RetentionProcessedEvents <= 0 ||
+		c.RetentionWebhookEvents <= 0 || c.RetentionIdempotency <= 0 ||
+		c.RetentionRefreshTokens <= 0 {
+		return fmt.Errorf("RETENTION_* windows must be positive")
+	}
+	if c.RetentionBatchSize <= 0 || c.RetentionMaxBatches <= 0 {
+		return fmt.Errorf("RETENTION_BATCH_SIZE and RETENTION_MAX_BATCHES must be positive")
 	}
 	return nil
 }

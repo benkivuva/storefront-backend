@@ -113,6 +113,8 @@ func TestLoad_Invalid(t *testing.T) {
 		{"same addrs", map[string]string{"HTTP_ADDR": ":8080", "INTERNAL_ADDR": ":8080"}},
 		{"zero auth capacity", map[string]string{"RATE_LIMIT_AUTH_CAPACITY": "0"}},
 		{"bad lockout schedule", map[string]string{"LOCKOUT_SCHEDULE": "garbage"}},
+		{"zero retention window", map[string]string{"RETENTION_OUTBOX": "0s"}},
+		{"zero retention batch", map[string]string{"RETENTION_BATCH_SIZE": "0"}},
 		{"access ttl >= refresh ttl", map[string]string{
 			"JWT_ACCESS_TTL": "8h", "JWT_REFRESH_TTL": "1h",
 		}},

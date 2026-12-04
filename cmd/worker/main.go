@@ -312,24 +312,53 @@ func runETIMSRetry(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client,
 }
 
 func runCleanup(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config) error {
-	outboxRepo := postgres.NewOutboxRepo(pool)
-	cutoff := time.Now().Add(-7 * 24 * time.Hour)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
-	slog.Info("starting outbox cleanup", "cutoff", cutoff)
-	deleted, err := outboxRepo.DeletePublishedBefore(ctx, cutoff)
-	if err != nil {
-		return fmt.Errorf("cleanup outbox: %w", err)
-	}
+	metrics.NewServer(postgres.NewOutboxRepo(pool), nil, ":9091").Start(ctx)
+	observer := metrics.NewRetentionObserver()
 
+	retention := service.NewRetentionService(postgres.NewRetentionRepo(pool), service.RetentionSettings{
+		Outbox:          cfg.RetentionOutbox,
+		ProcessedEvents: cfg.RetentionProcessedEvents,
+		WebhookEvents:   cfg.RetentionWebhookEvents,
+		Idempotency:     cfg.RetentionIdempotency,
+		RefreshTokens:   cfg.RetentionRefreshTokens,
+		BatchSize:       cfg.RetentionBatchSize,
+		MaxBatches:      cfg.RetentionMaxBatches,
+	}, clock.New(), observer)
+
+	slog.Info("starting retention cleanup",
+		"outbox", cfg.RetentionOutbox,
+		"processed_events", cfg.RetentionProcessedEvents,
+		"webhook_events", cfg.RetentionWebhookEvents,
+		"idempotency", cfg.RetentionIdempotency,
+		"refresh_tokens", cfg.RetentionRefreshTokens,
+		"batch_size", cfg.RetentionBatchSize,
+		"max_batches", cfg.RetentionMaxBatches)
+
+	counts, retentionErr := retention.Run(ctx)
+
+	// Loaded analytics spool rows use DATASYNC_RETENTION, not the RETENTION_*
+	// matrix. Unloaded and dead rows are never deleted here.
 	analyticsRepo := postgres.NewAnalyticsEventRepo(pool)
 	analyticsCutoff := time.Now().Add(-cfg.DataSyncRetention)
-	spoolDeleted, err := analyticsRepo.DeleteLoadedBefore(ctx, analyticsCutoff)
-	if err != nil {
-		return fmt.Errorf("cleanup analytics spool: %w", err)
+	spoolDeleted, spoolErr := analyticsRepo.DeleteLoadedBefore(ctx, analyticsCutoff)
+	if spoolErr != nil {
+		observer.Failed("analytics_events")
+	} else {
+		observer.Deleted("analytics_events", spoolDeleted)
 	}
 
-	slog.Info("cleanup complete", "outbox_rows_deleted", deleted,
+	slog.Info("cleanup complete", "deleted", counts,
 		"analytics_rows_deleted", spoolDeleted, "analytics_cutoff", analyticsCutoff)
+
+	if retentionErr != nil {
+		return fmt.Errorf("cleanup retention: %w", retentionErr)
+	}
+	if spoolErr != nil {
+		return fmt.Errorf("cleanup analytics spool: %w", spoolErr)
+	}
 	return nil
 }
 
