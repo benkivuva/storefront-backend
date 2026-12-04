@@ -14,6 +14,13 @@ var (
 	ErrPriceChanged = errors.New("service: prices have changed since the cart was created")
 )
 
+// CheckoutObserver records funnel outcomes without knowing about Prometheus.
+// A nil observer is allowed.
+type CheckoutObserver interface {
+	Checkout(result string)
+	Oversell()
+}
+
 type CheckoutService struct {
 	carts     domain.CartRepository
 	products  domain.ProductRepository
@@ -21,7 +28,12 @@ type CheckoutService struct {
 	checkout  domain.CheckoutRepository
 	ids       domain.IDGenerator
 	clock     domain.Clock
+	observer  CheckoutObserver
 }
+
+// SetObserver attaches the funnel observer. It is optional so unit tests and
+// alternate entrypoints do not need a metrics backend.
+func (s *CheckoutService) SetObserver(o CheckoutObserver) { s.observer = o }
 
 func NewCheckoutService(carts domain.CartRepository, products domain.ProductRepository, addresses domain.AddressRepository, checkout domain.CheckoutRepository, ids domain.IDGenerator, clock domain.Clock) *CheckoutService {
 	return &CheckoutService{
@@ -34,7 +46,25 @@ func NewCheckoutService(carts domain.CartRepository, products domain.ProductRepo
 	}
 }
 
-func (s *CheckoutService) Checkout(ctx context.Context, userID, addressID domain.ID, expectedTotalMinor int64, idempotencyKey string) (*domain.Order, error) {
+func (s *CheckoutService) Checkout(ctx context.Context, userID, addressID domain.ID, expectedTotalMinor int64, idempotencyKey string) (order *domain.Order, err error) {
+	if s.observer != nil {
+		defer func() {
+			switch {
+			case err == nil:
+				s.observer.Checkout("success")
+			case errors.Is(err, ErrEmptyCart):
+				s.observer.Checkout("empty_cart")
+			case errors.Is(err, ErrPriceChanged):
+				s.observer.Checkout("price_changed")
+			case errors.Is(err, domain.ErrConflict):
+				s.observer.Checkout("oversell")
+				s.observer.Oversell()
+			default:
+				s.observer.Checkout("error")
+			}
+		}()
+	}
+
 	// 1. Verify Address Ownership
 	addr, err := s.addresses.FindByID(ctx, addressID)
 	if err != nil || addr.UserID() != userID {
@@ -110,7 +140,7 @@ func (s *CheckoutService) Checkout(ctx context.Context, userID, addressID domain
 
 	expireAt := now.Add(15 * time.Minute)
 
-	order, err := domain.NewOrder(s.ids.NewID(), userID, addressID, snapshots, deliveryFee, now, expireAt)
+	order, err = domain.NewOrder(s.ids.NewID(), userID, addressID, snapshots, deliveryFee, now, expireAt)
 	if err != nil {
 		return nil, err
 	}

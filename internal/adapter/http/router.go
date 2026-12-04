@@ -51,6 +51,7 @@ func NewPublicRouter(cfg RouterConfig) chi.Router {
 	r := chi.NewRouter()
 
 	r.Use(middleware.RequestID())
+	r.Use(middleware.HTTPMetrics())
 	r.Use(middleware.Tracing())
 	r.Use(middleware.SecurityHeaders(middleware.SecurityHeadersConfig{Prod: cfg.Prod}))
 	r.Use(middleware.CORS(cfg.AllowedOrigins, true))

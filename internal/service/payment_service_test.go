@@ -65,6 +65,9 @@ func (m *mockPaymentRepo) GetLatestSucceededByOrderID(ctx context.Context, order
 func (m *mockPaymentRepo) ListByStatus(ctx context.Context, status domain.PaymentStatus, limit int) ([]*domain.Payment, error) {
 	return nil, nil
 }
+func (m *mockPaymentRepo) ListByOrder(ctx context.Context, orderID domain.ID) ([]*domain.Payment, error) {
+	return nil, nil
+}
 func (m *mockPaymentRepo) ListStaleOpen(ctx context.Context, before time.Time, limit int) ([]*domain.Payment, error) {
 	return m.stale, nil
 }

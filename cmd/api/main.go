@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	goredis "github.com/redis/go-redis/v9"
+	_ "go.uber.org/automaxprocs"
 
 	"github.com/benkivuva/storefront-backend/internal/adapter/bigquery"
 	"github.com/benkivuva/storefront-backend/internal/adapter/etims"
@@ -59,6 +60,7 @@ func run() error {
 	if err := pool.Ping(ctx); err != nil {
 		return fmt.Errorf("database ping: %w", err)
 	}
+	metrics.RegisterDBPool("api", pool)
 	logger.Info("database connected")
 
 	cacheClient, err := parseRedis(cfg.RedisCacheURL)
@@ -180,6 +182,7 @@ func run() error {
 
 	cartSvc := service.NewCartService(cartRepo, productRepo, gen, clk)
 	checkoutSvc := service.NewCheckoutService(cartRepo, productRepo, addressRepo, checkoutRepo, gen, clk)
+	checkoutSvc.SetObserver(metrics.NewCheckoutObserver())
 	orderSvc := service.NewOrderService(orderRepo, clk)
 
 	// --- Sprint 7: Payment and Refund Service Wiring ---

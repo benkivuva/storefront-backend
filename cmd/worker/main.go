@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	goredis "github.com/redis/go-redis/v9"
+	_ "go.uber.org/automaxprocs"
 
 	"github.com/benkivuva/storefront-backend/internal/adapter/bigquery"
 	"github.com/benkivuva/storefront-backend/internal/adapter/etims"
@@ -32,6 +33,20 @@ func main() {
 	if err := run(); err != nil {
 		slog.New(slog.NewJSONHandler(os.Stderr, nil)).Error("fatal", "err", err)
 		os.Exit(1)
+	}
+}
+
+// metricRole keeps the process role label bounded to a small vocabulary.
+// Several consumer binaries share the "consumer" role because the dashboards
+// and pool budget treat them together.
+func metricRole(role string) string {
+	switch role {
+	case "relay", "cleanup", "reaper", "reconciler", "datasync-loader", "etims-retry":
+		return role
+	case "consumer-email", "consumer-etims", "consumer-datasync":
+		return "consumer"
+	default:
+		return "one-shot"
 	}
 }
 
@@ -60,6 +75,7 @@ func run() error {
 	if err := pool.Ping(ctx); err != nil {
 		return fmt.Errorf("database ping: %w", err)
 	}
+	metrics.RegisterDBPool(metricRole(role), pool)
 
 	streamsOpts, err := goredis.ParseURL(cfg.RedisStreamsURL)
 	if err != nil {
@@ -82,9 +98,9 @@ func run() error {
 	case "cleanup":
 		err = runCleanup(ctx, pool, cfg)
 	case "reaper":
-		err = runReaper(ctx, pool, cfg)
+		err = runReaper(ctx, pool, cfg, sigCh)
 	case "reconciler":
-		err = runReconciler(ctx, pool, cfg)
+		err = runReconciler(ctx, pool, cfg, sigCh)
 	case "consumer-etims":
 		err = runETIMSConsumer(ctx, pool, rdb, cfg, sigCh)
 	case "etims-retry":
@@ -368,6 +384,7 @@ func runDataSyncConsumer(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.C
 }
 
 func runDataSyncLoader(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, sigCh chan os.Signal) error {
+	metrics.NewServer(postgres.NewOutboxRepo(pool), nil, ":9091").Start(ctx)
 	loader, err := bigquery.FromConfig(cfg)
 	if err != nil {
 		return fmt.Errorf("datasync loader: %w", err)
@@ -466,7 +483,8 @@ func runReplay(ctx context.Context, pool *pgxpool.Pool, rdb *goredis.Client) err
 	return nil
 }
 
-func runReaper(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config) error {
+func runReaper(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, sigCh chan os.Signal) error {
+	metrics.NewServer(postgres.NewOutboxRepo(pool), nil, ":9091").Start(ctx)
 	gen := idgen.New()
 	clk := clock.New()
 	registry, err := payments.FromConfig(cfg)
@@ -491,6 +509,8 @@ func runReaper(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config) erro
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-sigCh:
+			return nil
 		case <-ticker.C:
 			reaped, err := svc.ReapExpiredOrders(ctx)
 			if err != nil {
@@ -506,7 +526,8 @@ func runReaper(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config) erro
 // status filter, and records a settlement-drift run per provider. It is the
 // safety net for webhooks that never arrive and for provider timeouts that
 // hid a successful charge.
-func runReconciler(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config) error {
+func runReconciler(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, sigCh chan os.Signal) error {
+	metrics.NewServer(postgres.NewOutboxRepo(pool), nil, ":9091").Start(ctx)
 	gen := idgen.New()
 	clk := clock.New()
 	registry, err := payments.FromConfig(cfg)
@@ -531,6 +552,8 @@ func runReconciler(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config) 
 	for {
 		select {
 		case <-ctx.Done():
+			return nil
+		case <-sigCh:
 			return nil
 		case <-ticker.C:
 			started := time.Now()
