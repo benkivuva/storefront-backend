@@ -23,28 +23,29 @@ const (
 )
 
 type RouterConfig struct {
-	AuthHandler       *handlers.AuthHandler
-	MeHandler         *handlers.MeHandler
-	CatalogHandler    *handlers.CatalogHandler
-	CartHandler       *handlers.CartHandler
-	CheckoutHandler   *handlers.CheckoutHandler
-	OrderHandler      *handlers.OrderHandler
-	PaymentHandler    *handlers.PaymentHandler
-	RefundHandler     *handlers.RefundHandler
-	ReconcileHandler  *handlers.ReconciliationHandler
-	TaxInvoiceHandler *handlers.TaxInvoiceHandler
-	AnalyticsHandler  *handlers.AnalyticsHandler
-	JWTVerifier       middleware.TokenVerifier
-	IdempotencyRepo   domain.IdempotencyRepository
-	AuthLimiter       middleware.RateLimiter
-	AuthFallback      middleware.RateLimiter
-	GlobalLimiter     middleware.RateLimiter
-	GlobalFallback    middleware.RateLimiter
-	TrustedProxies    []netip.Prefix
-	AllowedOrigins    []string
-	AuthCapacity      int
-	GlobalCapacity    int
-	Prod              bool
+	AuthHandler        *handlers.AuthHandler
+	MeHandler          *handlers.MeHandler
+	CatalogHandler     *handlers.CatalogHandler
+	CartHandler        *handlers.CartHandler
+	CheckoutHandler    *handlers.CheckoutHandler
+	OrderHandler       *handlers.OrderHandler
+	PaymentHandler     *handlers.PaymentHandler
+	RefundHandler      *handlers.RefundHandler
+	ReconcileHandler   *handlers.ReconciliationHandler
+	TaxInvoiceHandler  *handlers.TaxInvoiceHandler
+	AnalyticsHandler   *handlers.AnalyticsHandler
+	DataSubjectHandler *handlers.DataSubjectHandler
+	JWTVerifier        middleware.TokenVerifier
+	IdempotencyRepo    domain.IdempotencyRepository
+	AuthLimiter        middleware.RateLimiter
+	AuthFallback       middleware.RateLimiter
+	GlobalLimiter      middleware.RateLimiter
+	GlobalFallback     middleware.RateLimiter
+	TrustedProxies     []netip.Prefix
+	AllowedOrigins     []string
+	AuthCapacity       int
+	GlobalCapacity     int
+	Prod               bool
 }
 
 func NewPublicRouter(cfg RouterConfig) chi.Router {
@@ -220,6 +221,9 @@ func NewPublicRouter(cfg RouterConfig) chi.Router {
 		r.Get("/analytics/sales", cfg.AnalyticsHandler.Sales)
 		r.Get("/analytics/customers/top", cfg.AnalyticsHandler.TopCustomers)
 		r.Get("/analytics/products/top", cfg.AnalyticsHandler.TopProducts)
+		r.Get("/users/{id}/export", cfg.DataSubjectHandler.Export)
+		r.With(middleware.Idempotency(cfg.IdempotencyRepo)).
+			Post("/users/{id}/anonymise", cfg.DataSubjectHandler.Anonymise)
 	})
 
 	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {

@@ -90,6 +90,28 @@ ORDER BY updated_at ASC LIMIT $2`, before, limit)
 	return out, rows.Err()
 }
 
+// ListByOrder returns every payment attempt for an order, oldest first. It is
+// used by the data-subject export; payloads are never selected.
+func (r *PaymentRepo) ListByOrder(ctx context.Context, orderID domain.ID) ([]*domain.Payment, error) {
+	rows, err := r.pool.Query(ctx, `
+SELECT id, order_id, provider, method, status, amount_minor, currency, coalesce(provider_ref, ''), coalesce(provider_txn_id, ''), coalesce(failure_reason, ''), created_at, updated_at
+FROM payments WHERE order_id = $1 ORDER BY created_at ASC`, toUUID(orderID))
+	if err != nil {
+		return nil, fmt.Errorf("payment list by order: %w", err)
+	}
+	defer rows.Close()
+
+	var out []*domain.Payment
+	for rows.Next() {
+		p, err := scanPayment(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
 func (r *PaymentRepo) ListByStatus(ctx context.Context, status domain.PaymentStatus, limit int) ([]*domain.Payment, error) {
 	rows, err := r.pool.Query(ctx, `
 SELECT id, order_id, provider, method, status, amount_minor, currency, coalesce(provider_ref, ''), coalesce(provider_txn_id, ''), coalesce(failure_reason, ''), created_at, updated_at

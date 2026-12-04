@@ -201,8 +201,9 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("etims provider: %w", err)
 	}
+	taxInvoiceRepo := postgres.NewTaxInvoiceRepo(pool)
 	taxInvoiceSvc := service.NewTaxInvoiceService(
-		postgres.NewTaxInvoiceRepo(pool), orderRepo, refundRepo, taxProvider, gen, clk,
+		taxInvoiceRepo, orderRepo, refundRepo, taxProvider, gen, clk,
 		service.TaxInvoiceConfig{
 			IssueForAll:       cfg.ETIMSIssueForAll,
 			MaxAttempts:       cfg.ETIMSMaxAttempts,
@@ -217,6 +218,13 @@ func run() error {
 	)
 	taxInvoiceSvc.SetObserver(metrics.NewComplianceObserver())
 	taxInvoiceSvc.SetAuditLog(auditLog)
+	// ---
+
+	// --- Sprint 9: data-subject export and erasure ---
+	dataSubjectSvc := service.NewDataSubjectService(
+		userRepo, addressRepo, orderRepo, paymentRepo, refundRepo, taxInvoiceRepo,
+		postgres.NewDataSubjectRepo(pool), hasher, gen, clk,
+	)
 	// ---
 
 	// --- Sprint 8: admin analytics reads ---
@@ -251,32 +259,34 @@ func run() error {
 	reconcileHandler := handlers.NewReconciliationHandler(reconciliationRepo)
 	taxInvoiceHandler := handlers.NewTaxInvoiceHandler(taxInvoiceSvc)
 	analyticsHandler := handlers.NewAnalyticsHandler(analyticsSvc)
+	dataSubjectHandler := handlers.NewDataSubjectHandler(dataSubjectSvc, trustedProxies)
 
 	ready := httpsrv.NewReady()
 	ready.SetDetails(cfg.ReadyDetails)
 	publicRouter := httpsrv.NewPublicRouter(httpsrv.RouterConfig{
-		AuthHandler:       authHandler,
-		MeHandler:         meHandler,
-		CatalogHandler:    catalogHandler,
-		CartHandler:       cartHandler,
-		CheckoutHandler:   checkoutHandler,
-		OrderHandler:      orderHandler,
-		PaymentHandler:    paymentHandler,
-		RefundHandler:     refundHandler,
-		ReconcileHandler:  reconcileHandler,
-		TaxInvoiceHandler: taxInvoiceHandler,
-		AnalyticsHandler:  analyticsHandler,
-		JWTVerifier:       middleware.NewJWTVerifier(ks),
-		IdempotencyRepo:   idemRepo,
-		AuthLimiter:       rateLimiterAdapter{inner: authRedisLimiter},
-		AuthFallback:      rateLimiterAdapter{inner: authMemLimiter},
-		GlobalLimiter:     rateLimiterAdapter{inner: globalRedisLimiter},
-		GlobalFallback:    rateLimiterAdapter{inner: globalMemLimiter},
-		TrustedProxies:    trustedProxies,
-		AllowedOrigins:    origins,
-		AuthCapacity:      cfg.RateLimitAuthCapacity,
-		GlobalCapacity:    cfg.RateLimitGlobalCapacity,
-		Prod:              cfg.IsProduction(),
+		AuthHandler:        authHandler,
+		MeHandler:          meHandler,
+		CatalogHandler:     catalogHandler,
+		CartHandler:        cartHandler,
+		CheckoutHandler:    checkoutHandler,
+		OrderHandler:       orderHandler,
+		PaymentHandler:     paymentHandler,
+		RefundHandler:      refundHandler,
+		ReconcileHandler:   reconcileHandler,
+		TaxInvoiceHandler:  taxInvoiceHandler,
+		AnalyticsHandler:   analyticsHandler,
+		DataSubjectHandler: dataSubjectHandler,
+		JWTVerifier:        middleware.NewJWTVerifier(ks),
+		IdempotencyRepo:    idemRepo,
+		AuthLimiter:        rateLimiterAdapter{inner: authRedisLimiter},
+		AuthFallback:       rateLimiterAdapter{inner: authMemLimiter},
+		GlobalLimiter:      rateLimiterAdapter{inner: globalRedisLimiter},
+		GlobalFallback:     rateLimiterAdapter{inner: globalMemLimiter},
+		TrustedProxies:     trustedProxies,
+		AllowedOrigins:     origins,
+		AuthCapacity:       cfg.RateLimitAuthCapacity,
+		GlobalCapacity:     cfg.RateLimitGlobalCapacity,
+		Prod:               cfg.IsProduction(),
 	})
 	internalRouter := httpsrv.NewInternalRouter(ready)
 

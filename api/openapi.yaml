@@ -234,6 +234,130 @@ components:
           type: array
           items: { $ref: '#/components/schemas/TopProduct' }
 
+    DataSubjectUser:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        name: { type: string }
+        role: { type: string, enum: [customer, admin] }
+        phone_e164: { type: string }
+        is_active: { type: boolean }
+        email_verified: { type: boolean }
+        email_verified_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    DataSubjectAddress:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        recipient: { type: string }
+        phone_e164: { type: string }
+        line1: { type: string }
+        line2: { type: string }
+        town: { type: string }
+        county: { type: string }
+        notes: { type: string }
+        created_at: { type: string, format: date-time }
+
+    DataSubjectPayment:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        provider: { type: string }
+        method: { type: string }
+        status: { type: string }
+        amount_minor: { type: integer }
+        currency: { type: string }
+        provider_reference: { type: string }
+        provider_transaction_id: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    DataSubjectRefund:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        payment_id: { type: string, format: uuid }
+        amount_minor: { type: integer }
+        currency: { type: string }
+        status: { type: string }
+        provider_reference: { type: string }
+        reason: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    DataSubjectInvoice:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        order_id: { type: string, format: uuid }
+        refund_id: { type: string, format: uuid }
+        kind: { type: string, enum: [SALE, CREDIT_NOTE] }
+        status: { type: string, enum: [PENDING, ISSUED, FAILED, PAUSED] }
+        currency: { type: string }
+        amount_minor: { type: integer }
+        tax_minor: { type: integer }
+        provider_reference: { type: string }
+        provider_invoice_number: { type: string }
+        issued_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+
+    DataSubjectOrder:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        order_number: { type: integer, format: int64 }
+        status: { type: string }
+        subtotal_minor: { type: integer }
+        tax_minor: { type: integer }
+        delivery_fee_minor: { type: integer }
+        total_minor: { type: integer }
+        currency: { type: string }
+        payment_expires_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              product_id: { type: string, format: uuid }
+              sku: { type: string }
+              product_name: { type: string }
+              quantity: { type: integer }
+              unit_price_minor: { type: integer }
+              tax_class: { type: string }
+              tax_rate_bp: { type: integer }
+              line_vat_minor: { type: integer }
+              line_gross_minor: { type: integer }
+        payments:
+          type: array
+          items: { $ref: '#/components/schemas/DataSubjectPayment' }
+        refunds:
+          type: array
+          items: { $ref: '#/components/schemas/DataSubjectRefund' }
+        tax_invoices:
+          type: array
+          items: { $ref: '#/components/schemas/DataSubjectInvoice' }
+
+    DataSubjectExport:
+      type: object
+      properties:
+        user: { $ref: '#/components/schemas/DataSubjectUser' }
+        addresses:
+          type: array
+          items: { $ref: '#/components/schemas/DataSubjectAddress' }
+        orders:
+          type: array
+          items: { $ref: '#/components/schemas/DataSubjectOrder' }
+
+    AnonymiseResponse:
+      type: object
+      properties:
+        user_id: { type: string, format: uuid }
+        anonymised: { type: boolean, description: False when the user was already anonymised. }
+
     ReconciliationRun:
       type: object
       properties:
@@ -786,6 +910,61 @@ paths:
         '400': { description: 'ANALYTICS_RANGE_INVALID or ANALYTICS_LIMIT_INVALID' }
         '403': { description: Forbidden }
         '503': { description: 'ANALYTICS_UNAVAILABLE' }
+
+  /api/v1/admin/users/{id}/export:
+    get:
+      summary: Export all personal data for a user (Admin only)
+      description: |
+        Returns profile, addresses, order headers and line snapshots, payment
+        references and amounts, refunds, and tax-invoice references. Never
+        returns password hashes, refresh tokens, webhook secrets, provider
+        payloads, raw event bodies, or audit rows. Cache-Control is no-store.
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Full data-subject export
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DataSubjectExport' }
+        '400': { description: 'INVALID_ID' }
+        '403': { description: Forbidden }
+        '404': { description: 'NOT_FOUND' }
+
+  /api/v1/admin/users/{id}/anonymise:
+    post:
+      summary: Erase direct identifiers for a user (Admin only)
+      description: |
+        Replaces the email with anon+<user-id>@invalid, name with Anonymised,
+        clears the phone, deactivates the account, rotates the password hash,
+        deletes addresses and pending credential tokens, and revokes refresh
+        tokens in one transaction. Orders, payments, refunds, and tax invoices
+        are retained for financial and statutory records. The audit row is
+        written in the same transaction and contains no PII.
+      security: [{ BearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string, format: uuid }
+        - in: header
+          name: Idempotency-Key
+          required: false
+          schema: { type: string }
+          description: Retries with the same key return the stored response.
+      responses:
+        '200':
+          description: Anonymisation result
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AnonymiseResponse' }
+        '400': { description: 'INVALID_ID' }
+        '403': { description: Forbidden }
+        '404': { description: 'NOT_FOUND' }
 
   /api/v1/webhooks/{provider}:
     post:

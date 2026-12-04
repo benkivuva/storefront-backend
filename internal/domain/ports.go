@@ -339,6 +339,7 @@ type PaymentRepository interface {
 	GetLatestByOrderID(ctx context.Context, orderID ID) (*Payment, error)
 	GetLatestSucceededByOrderID(ctx context.Context, orderID ID) (*Payment, error)
 	ListByStatus(ctx context.Context, status PaymentStatus, limit int) ([]*Payment, error)
+	ListByOrder(ctx context.Context, orderID ID) ([]*Payment, error)
 	ListStaleOpen(ctx context.Context, before time.Time, limit int) ([]*Payment, error)
 	UpdateStatus(ctx context.Context, p *Payment) error
 }
