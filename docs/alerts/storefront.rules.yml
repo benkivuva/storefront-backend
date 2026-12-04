@@ -1,252 +1,401 @@
-groups:
-  - name: storefront-eventing
-    interval: 30s
-    rules:
-      - alert: OutboxBacklog
-        expr: outbox_oldest_pending_seconds > 60
-        for: 2m
-        labels:
-          severity: warning
-          service: storefront-worker
-        annotations:
-          summary: "Outbox relay is falling behind"
-          description: "The oldest pending outbox event is {{ $value | humanizeDuration }} old."
-          runbook: "docs/runbooks/outbox-backlog.md"
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: storefront-rules
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+    app.kubernetes.io/part-of: storefront
+spec:
+  groups:
+    - name: storefront-http
+      interval: 30s
+      rules:
+        - alert: StorefrontAvailabilityBurnRate
+          expr: |
+            sum(rate(http_requests_total{namespace="storefront-backend",status!~"5.."}[5m]))
+              /
+            clamp_min(sum(rate(http_requests_total{namespace="storefront-backend"}[5m])), 0.001)
+              < 0.99
+          for: 10m
+          labels:
+            severity: critical
+            service: storefront-api
+          annotations:
+            summary: "Storefront availability is below 99%"
+            description: "The 5-minute success ratio has been below 99% for 10 minutes."
+            runbook_url: "https://github.com/benkivuva/retail-platform-gitops/blob/main/docs/runbook.md#storefront-availability"
 
-      - alert: OutboxBacklogCritical
-        expr: outbox_oldest_pending_seconds > 300
-        for: 5m
-        labels:
-          severity: critical
-          service: storefront-worker
-        annotations:
-          summary: "Outbox relay is stalled"
-          runbook: "docs/runbooks/outbox-backlog.md"
+        - alert: StorefrontLatencyHigh
+          expr: |
+            histogram_quantile(0.95,
+              sum by (le) (rate(http_request_duration_seconds_bucket{namespace="storefront-backend"}[5m]))
+            ) > 1
+          for: 10m
+          labels:
+            severity: warning
+            service: storefront-api
+          annotations:
+            summary: "Storefront p95 latency is above 1s"
+            description: "p95 latency has exceeded 1 second for 10 minutes."
+            runbook_url: "https://github.com/benkivuva/retail-platform-gitops/blob/main/docs/runbook.md#storefront-latency"
 
-      - alert: DeadLetterQueueNotEmpty
-        expr: dlq_depth > 0
-        for: 5m
-        labels:
-          severity: warning
-          service: storefront-worker
-        annotations:
-          summary: "Events are in the DLQ"
-          description: "dlq_depth is {{ $value }}."
-          runbook: "docs/runbooks/dlq-replay.md"
+        - alert: CheckoutErrorRateHigh
+          expr: |
+            sum(rate(checkout_total{namespace="storefront-backend",result!="success"}[5m]))
+              /
+            clamp_min(sum(rate(checkout_total{namespace="storefront-backend"}[5m])), 0.001)
+              > 0.05
+          for: 10m
+          labels:
+            severity: critical
+            service: storefront-api
+          annotations:
+            summary: "Checkout error rate is above 5%"
+            description: "More than 5% of checkouts have failed for 10 minutes."
+            runbook_url: "https://github.com/benkivuva/retail-platform-gitops/blob/main/docs/runbook.md#checkout-errors"
 
-      - alert: StreamPendingHigh
-        expr: redis_stream_pending > 1000
-        for: 10m
-        labels:
-          severity: warning
-          service: storefront-worker
-        annotations:
-          summary: "Consumer group has a large pending backlog"
-          description: "{{ $labels.stream }} / {{ $labels.group }} has {{ $value }} unacked entries."
-          runbook: "docs/runbooks/dlq-replay.md"
+    - name: storefront-eventing
+      interval: 30s
+      rules:
+        - alert: OutboxBacklog
+          expr: outbox_oldest_pending_seconds{namespace="storefront-backend"} > 60
+          for: 2m
+          labels:
+            severity: warning
+            service: storefront-worker
+          annotations:
+            summary: "Outbox relay is falling behind"
+            description: "The oldest pending outbox event is {{ $value | humanizeDuration }} old."
+            runbook_url: "https://github.com/benkivuva/storefront-backend/blob/main/docs/runbooks/outbox-backlog.md"
 
-  - name: storefront-cache
-    interval: 30s
-    rules:
-      - alert: CacheHitRatioLow
-        expr: |
-          sum(rate(cache_hits_total[5m]))
-            /
-          (sum(rate(cache_hits_total[5m])) + sum(rate(cache_misses_total[5m])))
-            < 0.8
-        for: 10m
-        labels:
-          severity: warning
-          service: storefront-api
-        annotations:
-          summary: "Catalog cache hit ratio is below 80%"
-          runbook: "docs/runbooks/cache.md"
+        - alert: OutboxBacklogCritical
+          expr: outbox_oldest_pending_seconds{namespace="storefront-backend"} > 300
+          for: 5m
+          labels:
+            severity: critical
+            service: storefront-worker
+          annotations:
+            summary: "Outbox relay is stalled"
+            runbook_url: "https://github.com/benkivuva/storefront-backend/blob/main/docs/runbooks/outbox-backlog.md"
 
-      - alert: CacheDown
-        expr: rate(cache_misses_total[5m]) > 0 and absent(rate(cache_hits_total[5m]))
-        for: 5m
-        labels:
-          severity: critical
-          service: storefront-api
-        annotations:
-          summary: "No cache hits are being recorded"
-          runbook: "docs/runbooks/cache.md"
+        - alert: DeadLetterQueueNotEmpty
+          expr: dlq_depth{namespace="storefront-backend"} > 0
+          for: 5m
+          labels:
+            severity: warning
+            service: storefront-worker
+          annotations:
+            summary: "Events are in the DLQ"
+            description: "dlq_depth is {{ $value }}."
+            runbook_url: "https://github.com/benkivuva/storefront-backend/blob/main/docs/runbooks/dlq-replay.md"
 
-  - name: storefront-compliance-analytics
-    interval: 30s
-    rules:
-      - alert: ETimsBacklogAge
-        expr: etims_backlog_age_seconds > 1800
-        for: 10m
-        labels:
-          severity: warning
-          service: storefront-worker
-        annotations:
-          summary: "eTIMS invoices are waiting too long"
-          description: "The oldest open invoice is {{ $value | humanizeDuration }} old."
-          runbook: "docs/runbooks/etims.md"
+        - alert: StreamPendingHigh
+          expr: redis_stream_pending{namespace="storefront-backend"} > 1000
+          for: 10m
+          labels:
+            severity: warning
+            service: storefront-worker
+          annotations:
+            summary: "Consumer group has a large pending backlog"
+            description: "{{ $labels.stream }} / {{ $labels.group }} has {{ $value }} unacked entries."
+            runbook_url: "https://github.com/benkivuva/storefront-backend/blob/main/docs/runbooks/dlq-replay.md"
 
-      - alert: ETimsBacklogAgeCritical
-        expr: etims_backlog_age_seconds > 7200
-        for: 10m
-        labels:
-          severity: critical
-          service: storefront-worker
-        annotations:
-          summary: "eTIMS compliance backlog is critical"
-          runbook: "docs/runbooks/etims.md"
+    - name: storefront-cache
+      interval: 30s
+      rules:
+        - alert: CacheHitRatioLow
+          expr: |
+            sum(rate(cache_hits_total{namespace="storefront-backend"}[5m]))
+              /
+            (sum(rate(cache_hits_total{namespace="storefront-backend"}[5m]))
+              + sum(rate(cache_misses_total{namespace="storefront-backend"}[5m])))
+              < 0.8
+          for: 10m
+          labels:
+            severity: warning
+            service: storefront-api
+          annotations:
+            summary: "Catalog cache hit ratio is below 80%"
+            runbook_url: "https://github.com/benkivuva/storefront-backend/blob/main/docs/runbooks/cache.md"
 
-      - alert: ETimsInvoiceFailureSpike
-        expr: sum(increase(etims_invoice_total{status="FAILED"}[15m])) > 5
-        for: 5m
-        labels:
-          severity: warning
-          service: storefront-worker
-        annotations:
-          summary: "eTIMS invoices are failing permanently"
-          description: "{{ $value }} invoices failed in 15 minutes."
-          runbook: "docs/runbooks/etims.md"
+        - alert: CacheDown
+          expr: rate(cache_misses_total{namespace="storefront-backend"}[5m]) > 0 and absent(rate(cache_hits_total{namespace="storefront-backend"}[5m]))
+          for: 5m
+          labels:
+            severity: critical
+            service: storefront-api
+          annotations:
+            summary: "No cache hits are being recorded"
+            runbook_url: "https://github.com/benkivuva/storefront-backend/blob/main/docs/runbooks/cache.md"
 
-      - alert: ETimsLastSuccessStale
-        expr: time() - etims_last_success_timestamp > 86400
-        for: 30m
-        labels:
-          severity: critical
-          service: storefront-worker
-        annotations:
-          summary: "No eTIMS invoice has issued in 24 hours"
-          runbook: "docs/runbooks/etims.md"
+    - name: storefront-compliance-analytics
+      interval: 30s
+      rules:
+        - alert: ETimsBacklogAge
+          expr: etims_backlog_age_seconds{namespace="storefront-backend"} > 1800
+          for: 10m
+          labels:
+            severity: warning
+            service: storefront-worker
+          annotations:
+            summary: "eTIMS invoices are waiting too long"
+            description: "The oldest open invoice is {{ $value | humanizeDuration }} old."
+            runbook_url: "https://github.com/benkivuva/storefront-backend/blob/main/docs/runbooks/etims.md"
 
-      - alert: DataSyncLag
-        expr: datasync_lag_seconds > 600
-        for: 10m
-        labels:
-          severity: warning
-          service: storefront-worker
-        annotations:
-          summary: "The warehouse spool is lagging"
-          description: "Oldest unloaded row is {{ $value | humanizeDuration }} old."
-          runbook: "docs/runbooks/datasync.md"
+        - alert: ETimsBacklogAgeCritical
+          expr: etims_backlog_age_seconds{namespace="storefront-backend"} > 7200
+          for: 10m
+          labels:
+            severity: critical
+            service: storefront-worker
+          annotations:
+            summary: "eTIMS compliance backlog is critical"
+            runbook_url: "https://github.com/benkivuva/storefront-backend/blob/main/docs/runbooks/etims.md"
 
-      - alert: DataSyncUnloadedBacklog
-        expr: datasync_unloaded_events > 10000 or datasync_lag_seconds > 1800
-        for: 10m
-        labels:
-          severity: critical
-          service: storefront-worker
-        annotations:
-          summary: "The datasync spool is backing up"
-          runbook: "docs/runbooks/datasync.md"
+        - alert: ETimsInvoiceFailureSpike
+          expr: sum(increase(etims_invoice_total{namespace="storefront-backend",status="FAILED"}[15m])) > 5
+          for: 5m
+          labels:
+            severity: warning
+            service: storefront-worker
+          annotations:
+            summary: "eTIMS invoices are failing permanently"
+            description: "{{ $value }} invoices failed in 15 minutes."
+            runbook_url: "https://github.com/benkivuva/storefront-backend/blob/main/docs/runbooks/etims.md"
 
-      - alert: DataSyncLoadFailures
-        expr: sum(increase(datasync_load_failures_total[15m])) > 3
-        for: 5m
-        labels:
-          severity: warning
-          service: storefront-worker
-        annotations:
-          summary: "Warehouse load jobs are failing"
-          runbook: "docs/runbooks/datasync.md"
+        - alert: ETimsLastSuccessStale
+          expr: time() - etims_last_success_timestamp{namespace="storefront-backend"} > 86400
+          for: 30m
+          labels:
+            severity: critical
+            service: storefront-worker
+          annotations:
+            summary: "No eTIMS invoice has issued in 24 hours"
+            runbook_url: "https://github.com/benkivuva/storefront-backend/blob/main/docs/runbooks/etims.md"
 
-      - alert: AnalyticsQueryCostHigh
-        expr: sum(increase(analytics_bytes_billed_total[1h])) > 10737418240
-        for: 5m
-        labels:
-          severity: warning
-          service: storefront-api
-        annotations:
-          summary: "Analytics queries billed more than 10 GiB in an hour"
-          runbook: "docs/runbooks/analytics.md"
+        - alert: DataSyncLag
+          expr: datasync_lag_seconds{namespace="storefront-backend"} > 600
+          for: 10m
+          labels:
+            severity: warning
+            service: storefront-worker
+          annotations:
+            summary: "The warehouse spool is lagging"
+            description: "Oldest unloaded row is {{ $value | humanizeDuration }} old."
+            runbook_url: "https://github.com/benkivuva/storefront-backend/blob/main/docs/runbooks/datasync.md"
 
-      - alert: AnalyticsCircuitOpen
-        expr: analytics_circuit_state == 2
-        for: 5m
-        labels:
-          severity: warning
-          service: storefront-api
-        annotations:
-          summary: "Analytics circuit breaker is open for {{ $labels.endpoint }}"
-          runbook: "docs/runbooks/analytics.md"
+        - alert: DataSyncUnloadedBacklog
+          expr: datasync_unloaded_events{namespace="storefront-backend"} > 10000 or datasync_lag_seconds{namespace="storefront-backend"} > 1800
+          for: 10m
+          labels:
+            severity: critical
+            service: storefront-worker
+          annotations:
+            summary: "The datasync spool is backing up"
+            runbook_url: "https://github.com/benkivuva/storefront-backend/blob/main/docs/runbooks/datasync.md"
 
-      - alert: AnalyticsDataStale
-        expr: analytics_data_age_seconds > 172800
-        for: 30m
-        labels:
-          severity: warning
-          service: storefront-api
-        annotations:
-          summary: "Warehouse marts are more than 48 hours old"
-          runbook: "docs/runbooks/analytics.md"
+        - alert: DataSyncLoadFailures
+          expr: sum(increase(datasync_load_failures_total{namespace="storefront-backend"}[15m])) > 3
+          for: 5m
+          labels:
+            severity: warning
+            service: storefront-worker
+          annotations:
+            summary: "Warehouse load jobs are failing"
+            runbook_url: "https://github.com/benkivuva/storefront-backend/blob/main/docs/runbooks/datasync.md"
 
-  - name: storefront-payments
-    interval: 30s
-    rules:
-      - alert: PaymentSignatureFailureSpike
-        expr: sum by (provider) (increase(payment_webhook_signature_failures_total[5m])) > 0
-        for: 5m
-        labels:
-          severity: critical
-          service: storefront-api
-        annotations:
-          summary: "Webhooks are failing signature or token verification"
-          description: "{{ $labels.provider }} has {{ $value }} rejected webhooks in 5 minutes."
-          runbook: "docs/runbooks/payments.md"
+        - alert: AnalyticsQueryCostHigh
+          expr: sum(increase(analytics_bytes_billed_total{namespace="storefront-backend"}[1h])) > 10737418240
+          for: 5m
+          labels:
+            severity: warning
+            service: storefront-api
+          annotations:
+            summary: "Analytics queries billed more than 10 GiB in an hour"
+            runbook_url: "https://github.com/benkivuva/storefront-backend/blob/main/docs/runbooks/analytics.md"
 
-      - alert: PaymentReconciliationStale
-        expr: time() - payment_reconciliation_last_success_timestamp > 900
-        for: 5m
-        labels:
-          severity: critical
-          service: storefront-worker
-        annotations:
-          summary: "The payment reconciler has not completed a sweep"
-          description: "Last successful sweep for {{ $labels.provider }} was {{ $value | humanizeDuration }} ago."
-          runbook: "docs/runbooks/reconciliation.md"
+        - alert: AnalyticsCircuitOpen
+          expr: analytics_circuit_state{namespace="storefront-backend"} == 2
+          for: 5m
+          labels:
+            severity: warning
+            service: storefront-api
+          annotations:
+            summary: "Analytics circuit breaker is open for {{ $labels.endpoint }}"
+            runbook_url: "https://github.com/benkivuva/storefront-backend/blob/main/docs/runbooks/analytics.md"
 
-      - alert: PaymentReconciliationDrift
-        expr: payment_reconciliation_drift_minor > 0
-        for: 5m
-        labels:
-          severity: critical
-          service: storefront-worker
-        annotations:
-          summary: "Captured payments are not attached to orders"
-          description: "{{ $labels.provider }} drift is {{ $value }} minor units."
-          runbook: "docs/runbooks/reconciliation.md"
+        - alert: AnalyticsDataStale
+          expr: analytics_data_age_seconds{namespace="storefront-backend"} > 172800
+          for: 30m
+          labels:
+            severity: warning
+            service: storefront-api
+          annotations:
+            summary: "Warehouse marts are more than 48 hours old"
+            runbook_url: "https://github.com/benkivuva/storefront-backend/blob/main/docs/runbooks/analytics.md"
 
-      - alert: PaymentsStuck
-        expr: payment_reconciliation_stuck_total > 10
-        for: 15m
-        labels:
-          severity: warning
-          service: storefront-worker
-        annotations:
-          summary: "Payments are stuck open past the reconciliation threshold"
-          description: "{{ $labels.provider }} has {{ $value }} payments still pending."
-          runbook: "docs/runbooks/payments.md"
+    - name: storefront-payments
+      interval: 30s
+      rules:
+        - alert: PaymentSignatureFailureSpike
+          expr: sum by (provider) (increase(payment_webhook_signature_failures_total{namespace="storefront-backend"}[5m])) > 0
+          for: 5m
+          labels:
+            severity: critical
+            service: storefront-api
+          annotations:
+            summary: "Webhooks are failing signature or token verification"
+            description: "{{ $labels.provider }} has {{ $value }} rejected webhooks in 5 minutes."
+            runbook_url: "https://github.com/benkivuva/storefront-backend/blob/main/docs/runbooks/payments.md"
 
-      - alert: PaymentProviderOutage
-        expr: |
-          sum by (provider) (rate(payment_initiated_total{outcome="retryable"}[5m]))
-            /
-          clamp_min(sum by (provider) (rate(payment_initiated_total[5m])), 0.001)
-            > 0.2
-        for: 10m
-        labels:
-          severity: critical
-          service: storefront-api
-        annotations:
-          summary: "A payment provider is failing most initiations"
-          description: "{{ $labels.provider }} retryable rate is above 20%."
-          runbook: "docs/runbooks/provider-outage.md"
+        - alert: PaymentReconciliationStale
+          expr: time() - payment_reconciliation_last_success_timestamp{namespace="storefront-backend"} > 900
+          for: 5m
+          labels:
+            severity: critical
+            service: storefront-worker
+          annotations:
+            summary: "The payment reconciler has not completed a sweep"
+            description: "Last successful sweep for {{ $labels.provider }} was {{ $value | humanizeDuration }} ago."
+            runbook_url: "https://github.com/benkivuva/storefront-backend/blob/main/docs/runbooks/reconciliation.md"
 
-      - alert: RefundFailureSpike
-        expr: sum by (provider) (increase(refund_total{outcome=~"failed|rejected"}[10m])) > 2
-        for: 5m
-        labels:
-          severity: warning
-          service: storefront-api
-        annotations:
-          summary: "Refunds are failing"
-          description: "{{ $labels.provider }} had {{ $value }} failed or rejected refunds in 10 minutes."
-          runbook: "docs/runbooks/refunds.md"
+        - alert: PaymentReconciliationDrift
+          expr: payment_reconciliation_drift_minor{namespace="storefront-backend"} > 0
+          for: 5m
+          labels:
+            severity: critical
+            service: storefront-worker
+          annotations:
+            summary: "Captured payments are not attached to orders"
+            description: "{{ $labels.provider }} drift is {{ $value }} minor units."
+            runbook_url: "https://github.com/benkivuva/storefront-backend/blob/main/docs/runbooks/reconciliation.md"
+
+        - alert: PaymentsStuck
+          expr: payment_reconciliation_stuck_total{namespace="storefront-backend"} > 10
+          for: 15m
+          labels:
+            severity: warning
+            service: storefront-worker
+          annotations:
+            summary: "Payments are stuck open past the reconciliation threshold"
+            description: "{{ $labels.provider }} has {{ $value }} payments still pending."
+            runbook_url: "https://github.com/benkivuva/storefront-backend/blob/main/docs/runbooks/payments.md"
+
+        - alert: PaymentProviderOutage
+          expr: |
+            sum by (provider) (rate(payment_initiated_total{namespace="storefront-backend",outcome="retryable"}[5m]))
+              /
+            clamp_min(sum by (provider) (rate(payment_initiated_total{namespace="storefront-backend"}[5m])), 0.001)
+              > 0.2
+          for: 10m
+          labels:
+            severity: critical
+            service: storefront-api
+          annotations:
+            summary: "A payment provider is failing most initiations"
+            description: "{{ $labels.provider }} retryable rate is above 20%."
+            runbook_url: "https://github.com/benkivuva/storefront-backend/blob/main/docs/runbooks/provider-outage.md"
+
+        - alert: RefundFailureSpike
+          expr: sum by (provider) (increase(refund_total{namespace="storefront-backend",outcome=~"failed|rejected"}[10m])) > 2
+          for: 5m
+          labels:
+            severity: warning
+            service: storefront-api
+          annotations:
+            summary: "Refunds are failing"
+            description: "{{ $labels.provider }} had {{ $value }} failed or rejected refunds in 10 minutes."
+            runbook_url: "https://github.com/benkivuva/storefront-backend/blob/main/docs/runbooks/refunds.md"
+
+    - name: storefront-database
+      interval: 30s
+      rules:
+        - alert: DBConnectionsHigh
+          expr: |
+            max by (role) (db_pool_connections{namespace="storefront-backend",state="total"})
+              /
+            clamp_min(max by (role) (db_pool_connections{namespace="storefront-backend",state="max"}), 1)
+              > 0.8
+          for: 10m
+          labels:
+            severity: warning
+            service: storefront-api
+          annotations:
+            summary: "Database pool is above 80% of its maximum"
+            description: "Role {{ $labels.role }} is using {{ $value | humanizePercentage }} of its pool."
+            runbook_url: "https://github.com/benkivuva/retail-platform-gitops/blob/main/docs/runbook.md#db-saturation"
+
+        - alert: DBPoolAcquireSaturated
+          expr: |
+            histogram_quantile(0.95,
+              sum by (le, role) (rate(db_pool_acquire_wait_seconds_bucket{namespace="storefront-backend"}[5m]))
+            ) > 0.5
+          for: 10m
+          labels:
+            severity: warning
+            service: storefront-api
+          annotations:
+            summary: "Database pool acquire wait p95 is above 500ms"
+            description: "Role {{ $labels.role }} is waiting on pool connections."
+            runbook_url: "https://github.com/benkivuva/retail-platform-gitops/blob/main/docs/runbook.md#db-saturation"
+
+        - alert: RedisMemoryHigh
+          expr: |
+            max by (pod) (
+              redis_memory_used_bytes{namespace="storefront-backend"}
+                /
+              clamp_min(redis_memory_max_bytes{namespace="storefront-backend"}, 1)
+            ) > 0.7
+          for: 10m
+          labels:
+            severity: warning
+            service: storefront-worker
+          annotations:
+            summary: "Redis memory is above 70%"
+            description: "Pod {{ $labels.pod }} is using {{ $value | humanizePercentage }} of its max memory."
+            runbook_url: "https://github.com/benkivuva/retail-platform-gitops/blob/main/docs/runbook.md#redis-memory"
+
+        - alert: RetentionStale
+          expr: time() - max(retention_last_success_timestamp{namespace="storefront-backend"}) > 129600
+          for: 30m
+          labels:
+            severity: warning
+            service: storefront-worker
+          annotations:
+            summary: "Retention cleanup has not succeeded in 36 hours"
+            runbook_url: "https://github.com/benkivuva/retail-platform-gitops/blob/main/docs/runbook.md#retention"
+
+        - alert: RetentionNeverSucceeded
+          expr: absent(retention_last_success_timestamp{namespace="storefront-backend"})
+          for: 36h
+          labels:
+            severity: warning
+            service: storefront-worker
+          annotations:
+            summary: "Retention cleanup has never reported success"
+            runbook_url: "https://github.com/benkivuva/retail-platform-gitops/blob/main/docs/runbook.md#retention"
+
+        - alert: RetentionFailed
+          expr: sum by (table) (increase(retention_failures_total{namespace="storefront-backend"}[1h])) > 0
+          for: 5m
+          labels:
+            severity: warning
+            service: storefront-worker
+          annotations:
+            summary: "Retention cleanup failed for {{ $labels.table }}"
+            runbook_url: "https://github.com/benkivuva/retail-platform-gitops/blob/main/docs/runbook.md#retention"
+
+    - name: storefront-supply-chain
+      interval: 30s
+      rules:
+        - alert: UnsignedImageRejected
+          expr: sum(increase(kyverno_policy_results_total{policy_name="verify-storefront-images",rule_result="fail"}[15m])) > 0
+          for: 5m
+          labels:
+            severity: critical
+            service: storefront-api
+          annotations:
+            summary: "Kyverno rejected a storefront image"
+            description: "A storefront pod failed signature or SBOM verification."
+            runbook_url: "https://github.com/benkivuva/retail-platform-gitops/blob/main/docs/runbook.md#supply-chain"
