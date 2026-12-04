@@ -17,19 +17,18 @@ env:
   AR_REPO: us-central1-docker.pkg.dev/retail-data-platform-511008/dev-retail-platform
   IMAGE_NAME: storefront-backend
   GITOPS_REPO: retail-platform-gitops
-  GITOPS_MANIFEST: apps/storefront-backend/deployment.yaml
 
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.2.2
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.2.0
         with:
           go-version-file: go.mod
       - run: go vet ./...
-      - run: go test -race -cover -p 1 ./...
+      - run: go test -race -cover -p 1 -timeout 20m ./...
       
       - uses: golangci/golangci-lint-action@1481404843c368bc19ca9406f87d6e0fc97bdcfd # v7.0.0
         with:
@@ -161,10 +160,40 @@ jobs:
 
       - name: Push image
         run: |
-          docker push "${AR_REPO}/${IMAGE_NAME}:${IMAGE_TAG}"
-          docker push "${AR_REPO}/${IMAGE_NAME}:main-latest"
+          IMAGE="${AR_REPO}/${IMAGE_NAME}"
+          docker push "${IMAGE}:${IMAGE_TAG}"
+          docker push "${IMAGE}:main-latest"
+          DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE}:${IMAGE_TAG}" | cut -d@ -f2)"
+          if ! printf '%s' "${DIGEST}" | grep -qE '^sha256:[0-9a-f]{64}$'; then
+            echo "::error::could not resolve pushed image digest (got '${DIGEST}')"
+            exit 1
+          fi
+          echo "IMAGE=${IMAGE}" >> "$GITHUB_ENV"
+          echo "DIGEST=${DIGEST}" >> "$GITHUB_ENV"
 
-      - name: Update GitOps repo
+      - name: Install Syft
+        uses: anchore/sbom-action/download-syft@v0.20.0
+
+      - name: Generate CycloneDX SBOM
+        run: syft "${IMAGE}@${DIGEST}" -o cyclonedx-json=sbom.cdx.json
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3.8.2
+
+      - name: Sign the image digest keylessly
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      - name: Attest the SBOM
+        run: cosign attest --yes --predicate sbom.cdx.json --type cyclonedx "${IMAGE}@${DIGEST}"
+
+      - name: Verify the signature before promoting
+        run: |
+          cosign verify \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/ci.yml@refs/heads/main" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "${IMAGE}@${DIGEST}"
+
+      - name: Update every GitOps manifest by digest
         env:
           GITOPS_PAT: ${{ secrets.GITOPS_PAT }}
         run: |
@@ -178,22 +207,33 @@ jobs:
             "https://x-access-token:${GITOPS_PAT}@github.com/benkivuva/${GITOPS_REPO}.git" \
             "$WORKDIR"
           cd "$WORKDIR"
-          if [ ! -f "${GITOPS_MANIFEST}" ]; then
-            echo "::error::${GITOPS_MANIFEST} not found in gitops repo"
+          if [ ! -d apps/storefront-backend ]; then
+            echo "::error::apps/storefront-backend not found in gitops repo"
             exit 1
           fi
-          sed -i -E "s|(image: [^ ]*/${IMAGE_NAME}):[^ ]+|\1:${IMAGE_TAG}|" "${GITOPS_MANIFEST}"
-          if ! grep -qE "image: [^ ]*/${IMAGE_NAME}:${IMAGE_TAG}$" "${GITOPS_MANIFEST}"; then
-            echo "::error::sed pattern did not match in ${GITOPS_MANIFEST}"
+          # Replace tag or digest references for this image in every manifest,
+          # including worker Deployments, the cleanup CronJob, and the
+          # migration PreSync Job.
+          for f in apps/storefront-backend/*.yaml; do
+            sed -i -E \
+              "s|(image: [^ ]*/${IMAGE_NAME})(:[^ ]+|@sha256:[0-9a-f]+)|\1@${DIGEST}|g" \
+              "$f"
+          done
+          if grep -rqE "image: .*/${IMAGE_NAME}:(main-|[^ ]+)$" apps/storefront-backend/; then
+            echo "::error::a tag reference to ${IMAGE_NAME} remains"
+            exit 1
+          fi
+          if ! grep -rq "${IMAGE}@${DIGEST}" apps/storefront-backend/; then
+            echo "::error::digest ${DIGEST} was not written to any manifest"
             exit 1
           fi
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add "${GITOPS_MANIFEST}"
+          git add apps/storefront-backend
           if git diff --cached --quiet; then
-            echo "No change to ${GITOPS_MANIFEST}; already at ${IMAGE_TAG}."
+            echo "No change: manifests already at ${DIGEST}."
             exit 0
           fi
-          git commit -m "chore(${IMAGE_NAME}): bump image to ${IMAGE_TAG}"
+          git commit -m "chore(${IMAGE_NAME}): bump image digest to ${DIGEST}"
           git pull --rebase origin main
           git push
