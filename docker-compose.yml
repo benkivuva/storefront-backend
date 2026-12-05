@@ -1,3 +1,42 @@
+x-app-env: &app-env
+  ENV: local
+  DATABASE_URL: postgres://storefront:storefront@pgbouncer:5432/storefront?sslmode=disable
+  MIGRATION_DATABASE_URL: postgres://storefront:storefront@postgres:5432/storefront?sslmode=disable
+  REDIS_CACHE_URL: redis://redis-cache:6379/0
+  REDIS_STREAMS_URL: redis://redis-streams:6379/0
+  JWT_PRIVATE_KEY_B64: ${JWT_PRIVATE_KEY_B64:?run scripts/local-stack.sh up to generate a dev key}
+  JWT_SIGNING_KID: kid-local
+  PAYMENT_PROVIDER: mock
+  ETIMS_MODE: mock
+  ANALYTICS_MODE: mock
+  DATASYNC_MODE: mock
+  LOG_LEVEL: info
+  # The load campaign must not be shaped by the per-IP production defaults.
+  # Rate limiting itself is covered by its own middleware and game-day tests.
+  RATE_LIMIT_GLOBAL_CAPACITY: "10000000"
+  RATE_LIMIT_AUTH_CAPACITY: "100000"
+
+x-app: &app
+  image: storefront-backend:local
+  profiles: ["local"]
+  restart: unless-stopped
+  environment: *app-env
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+    postgres:
+      condition: service_healthy
+    pgbouncer:
+      condition: service_healthy
+    redis-cache:
+      condition: service_healthy
+    redis-streams:
+      condition: service_healthy
+
+x-worker: &worker
+  <<: *app
+  command: ["/worker", "relay"]
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -9,6 +48,7 @@ services:
       - "5432:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
+    mem_limit: 384m
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U storefront -d storefront"]
       interval: 3s
@@ -30,6 +70,7 @@ services:
       AUTH_TYPE: scram-sha-256
     ports:
       - "6432:5432"
+    mem_limit: 64m
     depends_on:
       postgres:
         condition: service_healthy
@@ -43,12 +84,13 @@ services:
     image: redis:7-alpine
     command: >
       redis-server
-      --maxmemory 256mb
+      --maxmemory 128mb
       --maxmemory-policy allkeys-lru
       --save ""
       --appendonly no
     ports:
       - "6379:6379"
+    mem_limit: 192m
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 3s
@@ -59,7 +101,7 @@ services:
     image: redis:7-alpine
     command: >
       redis-server
-      --maxmemory 512mb
+      --maxmemory 192mb
       --maxmemory-policy noeviction
       --appendonly yes
       --appendfsync everysec
@@ -68,11 +110,89 @@ services:
       - "6380:6379"
     volumes:
       - redis-streams-data:/data
+    mem_limit: 256m
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 3s
       timeout: 2s
       retries: 20
+
+  migrate:
+    image: storefront-backend:local
+    profiles: ["local"]
+    command: ["/migrate", "up"]
+    environment: *app-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      pgbouncer:
+        condition: service_healthy
+    restart: "no"
+    mem_limit: 64m
+
+  api:
+    <<: *app
+    command: ["/api"]
+    ports:
+      - "8080:8080"
+      - "9090:9090"
+    mem_limit: 256m
+
+  worker-relay:
+    <<: *worker
+    command: ["/worker", "relay"]
+    ports:
+      - "9091:9091"
+    mem_limit: 64m
+
+  worker-email:
+    <<: *worker
+    command: ["/worker", "consumer-email"]
+    ports:
+      - "9092:9091"
+    mem_limit: 64m
+
+  worker-etims:
+    <<: *worker
+    command: ["/worker", "consumer-etims"]
+    ports:
+      - "9093:9091"
+    mem_limit: 64m
+
+  worker-etims-retry:
+    <<: *worker
+    command: ["/worker", "etims-retry"]
+    ports:
+      - "9094:9091"
+    mem_limit: 64m
+
+  worker-datasync:
+    <<: *worker
+    command: ["/worker", "consumer-datasync"]
+    ports:
+      - "9095:9091"
+    mem_limit: 64m
+
+  worker-datasync-loader:
+    <<: *worker
+    command: ["/worker", "datasync-loader"]
+    ports:
+      - "9096:9091"
+    mem_limit: 64m
+
+  worker-reaper:
+    <<: *worker
+    command: ["/worker", "reaper"]
+    ports:
+      - "9097:9091"
+    mem_limit: 64m
+
+  worker-reconciler:
+    <<: *worker
+    command: ["/worker", "reconciler"]
+    ports:
+      - "9098:9091"
+    mem_limit: 64m
 
 volumes:
   postgres-data:
