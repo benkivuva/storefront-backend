@@ -47,6 +47,23 @@ test-contract:
 > @if [ -z "$(PROVIDER)" ]; then echo "usage: make test-contract PROVIDER=paystack|daraja|mock [SANDBOX=1]"; exit 1; fi
 > PROVIDER=$(PROVIDER) CONTRACT_SANDBOX=$(SANDBOX) go test -count=1 -v ./test/contract/...
 
+test-contract-all:
+> @set -e; for p in mock paystack daraja etims bigquery; do \
+>   echo "== contract: $$p"; \
+>   PROVIDER=$$p CONTRACT_SANDBOX=0 go test -count=1 ./test/contract/...; \
+> done
+
+# Security baseline. Override TRIVY/GITLEAKS when the binaries are not on PATH.
+TRIVY ?= trivy
+GITLEAKS ?= gitleaks
+sec:
+> go run github.com/securego/gosec/v2/cmd/gosec@v2.30.0 -quiet -exclude-dir=.git -exclude-dir=.local ./...
+> go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+> $(TRIVY) fs --exit-code 1 --ignore-unfixed --severity HIGH,CRITICAL --scanners vuln .
+> $(GITLEAKS) detect --source . --no-git --config .gitleaks.toml --redact --exit-code 1
+> go test ./internal/adapter/http/... -run 'TestRouter_AuthzMatrix|TestAuthzMatrix_DocIsCurrent' -count=1
+
+
 .PHONY: genkey
 genkey:
 > @if [ -f $(HOME)/.storefront-dev-key ]; then \
