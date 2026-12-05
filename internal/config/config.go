@@ -44,6 +44,8 @@ type Config struct {
 	ShutdownPropagation  time.Duration `env:"SHUTDOWN_PROPAGATION"   envDefault:"5s"`
 	DatabaseURL          string        `env:"DATABASE_URL"`
 	MigrationDatabaseURL string        `env:"MIGRATION_DATABASE_URL"`
+	DBMaxConns           int32         `env:"DB_MAX_CONNS"           envDefault:"20"`
+	DBMinConns           int32         `env:"DB_MIN_CONNS"           envDefault:"2"`
 
 	RedisCacheURL   string `env:"REDIS_CACHE_URL"   envDefault:"redis://localhost:6379/0"`
 	RedisStreamsURL string `env:"REDIS_STREAMS_URL" envDefault:"redis://localhost:6380/0"`
@@ -439,6 +441,9 @@ func (c *Config) validate() error {
 	}
 	if c.RedisCacheURL == "" || c.RedisStreamsURL == "" {
 		return fmt.Errorf("REDIS_CACHE_URL and REDIS_STREAMS_URL required")
+	}
+	if c.DBMaxConns <= 0 || c.DBMinConns < 0 || c.DBMinConns > c.DBMaxConns {
+		return fmt.Errorf("DB_MAX_CONNS must be positive and DB_MIN_CONNS between 0 and DB_MAX_CONNS")
 	}
 	if _, err := c.ParseJWTSigningKey(); err != nil {
 		return err
