@@ -2,10 +2,14 @@ x-app-env: &app-env
   ENV: local
   DATABASE_URL: postgres://storefront:storefront@pgbouncer:5432/storefront?sslmode=disable
   MIGRATION_DATABASE_URL: postgres://storefront:storefront@postgres:5432/storefront?sslmode=disable
+  DB_MAX_CONNS: "20"
+  DB_MIN_CONNS: "2"
   REDIS_CACHE_URL: redis://redis-cache:6379/0
   REDIS_STREAMS_URL: redis://redis-streams:6379/0
   JWT_PRIVATE_KEY_B64: ${JWT_PRIVATE_KEY_B64:?run scripts/local-stack.sh up to generate a dev key}
   JWT_SIGNING_KID: kid-local
+  # Load tokens must outlive the longest soak.
+  JWT_ACCESS_TTL: "24h"
   PAYMENT_PROVIDER: mock
   ETIMS_MODE: mock
   ANALYTICS_MODE: mock
