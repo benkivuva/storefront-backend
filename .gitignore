@@ -6,7 +6,8 @@ coverage.txt
 .env
 .env.*
 !.env.example
-.local/
+.local/*
+!.local/provider.env.example
 *.pem
 *.key
 .idea/
