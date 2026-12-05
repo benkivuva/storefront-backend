@@ -20,6 +20,9 @@ x-app: &app
   image: storefront-backend:local
   profiles: ["local"]
   restart: unless-stopped
+  # The image ENTRYPOINT is /api; compose `command` maps to CMD, so clear the
+  # entrypoint and pass the full argv in `command`.
+  entrypoint: []
   environment: *app-env
   depends_on:
     migrate:
@@ -120,6 +123,7 @@ services:
   migrate:
     image: storefront-backend:local
     profiles: ["local"]
+    entrypoint: []
     command: ["/migrate", "up"]
     environment: *app-env
     depends_on:
