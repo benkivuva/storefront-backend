@@ -210,6 +210,16 @@ func TestMockProvider_SimulateOutcomes(t *testing.T) {
 			t.Error("expected timeout error")
 		}
 	})
+
+	t.Run("unconfirmed reference stays pending", func(t *testing.T) {
+		evt, err := provider.Status(context.Background(), "mock-ref-unknown")
+		if err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+		if evt.Status != domain.PaymentPending {
+			t.Errorf("expected PENDING, got %s", evt.Status)
+		}
+	})
 }
 
 func TestMockProvider_RefundModes(t *testing.T) {

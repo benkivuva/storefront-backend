@@ -131,7 +131,7 @@ func (p *Provider) Status(ctx context.Context, providerRef string) (domain.Webho
 			Status:      domain.PaymentPending,
 			RawPayload:  []byte(`{"status":"pending"}`),
 		}, nil
-	default:
+	case strings.Contains(providerRef, "success"):
 		return domain.WebhookEvent{
 			ProviderRef:    providerRef,
 			Status:         domain.PaymentSucceeded,
@@ -139,6 +139,14 @@ func (p *Provider) Status(ctx context.Context, providerRef string) (domain.Webho
 			Currency:       "KES",
 			RawPayload:     []byte(`{"status":"succeeded"}`),
 			SignatureValid: true,
+		}, nil
+	default:
+		// An unconfirmed reference is still pending. Treating every reference
+		// as succeeded made the reaper orphan every expired unpaid order.
+		return domain.WebhookEvent{
+			ProviderRef: providerRef,
+			Status:      domain.PaymentPending,
+			RawPayload:  []byte(`{"status":"pending"}`),
 		}, nil
 	}
 }
