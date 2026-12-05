@@ -1,0 +1,17 @@
+title = "storefront-backend"
+
+[extend]
+useDefault = true
+
+# The API guide shows deliberately truncated JWTs as response examples. They are
+# not usable tokens, but the prefix matches the JWT rule.
+[[allowlists]]
+description = "truncated example tokens in the API guide"
+paths = ['''api-documentation\.md''']
+
+# .local/ holds sandbox credentials, generated signing keys and load fixtures.
+# It is git-excluded and never present in a CI checkout; the allowlist keeps a
+# developer's local scan focused on committed content.
+[[allowlists]]
+description = "git-excluded local credentials and fixtures"
+paths = ['''\.local/''']
