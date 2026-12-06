@@ -18,6 +18,12 @@ real services instead of mocks at the HTTP boundary.
 scripts/local-stack.sh up
 ```
 
+The script wraps the canonical invocation, which you can also run directly:
+
+```bash
+docker compose --env-file .local/stack.env --profile local ps
+```
+
 `up` builds `storefront-backend:local`, generates `.local/jwt.env` once, starts
 the profile, waits for the internal health endpoint, seeds `testdata/catalog.csv`
 when the catalog is empty, creates the load fixtures, and runs the smoke check.
