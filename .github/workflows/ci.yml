@@ -187,7 +187,7 @@ jobs:
           /tmp/gitleaks detect --source . --no-git --config .gitleaks.toml --redact --exit-code 1
 
       - name: Trivy filesystem scan
-        uses: aquasecurity/trivy-action@ed142fd234b6d8814a16552f9468831667028f7d # v0.36.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           version: v0.77.0
           scan-type: fs
@@ -233,7 +233,7 @@ jobs:
             .
 
       - name: Scan for HIGH/CRITICAL vulnerabilities
-        uses: aquasecurity/trivy-action@ed142fd234b6d8814a16552f9468831667028f7d # v0.36.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           version: v0.77.0
           image-ref: "${{ env.AR_REPO }}/${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}"
