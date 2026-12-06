@@ -50,7 +50,11 @@ func TestE2E_EventingPipeline(t *testing.T) {
 	reader := adapterredis.NewStreamReader(s.Redis, "events:order", "events:dlq")
 	userRepo := postgres.NewUserRepo(s.Pool)
 
-	mailCh := make(chan domain.MailMessage, 1)
+	// Other tests run in parallel and write OrderCreated events to the shared
+	// stream. This consumer will deliver mail for those orders too, so keep a
+	// generous buffer; a size-one channel blocks the consumer and stalls the
+	// test when an unrelated event arrives first.
+	mailCh := make(chan domain.MailMessage, 256)
 	mailer := &channelMailer{Ch: mailCh}
 
 	emailHandler := service.NewEmailHandler(mailer, userRepo)
@@ -152,25 +156,48 @@ func TestE2E_EventingPipeline(t *testing.T) {
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("checkout failed: %d body=%s", rec.Code, rec.Body.String())
 	}
-
-	// Wait for Email
-	select {
-	case msg := <-mailCh:
-		if msg.To != custEmail {
-			t.Errorf("email sent to wrong user: got %s, want %s", msg.To, custEmail)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timeout: did not receive email within 5 seconds.")
+	var checkoutResp struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &checkoutResp); err != nil || checkoutResp.ID == "" {
+		t.Fatalf("decode checkout response: %v body=%s", err, rec.Body.String())
 	}
 
-	// Poll database for up to 2 seconds to allow the consumer to finish writing
+	// Wait for this customer's email. The shared stream also carries orders
+	// created by parallel tests, so drain and ignore messages for other users.
+	var gotMsg bool
+	mailDeadline := time.After(5 * time.Second)
+	for !gotMsg {
+		select {
+		case msg := <-mailCh:
+			if msg.To == custEmail {
+				gotMsg = true
+			}
+		case <-mailDeadline:
+			t.Fatal("timeout: did not receive email within 5 seconds.")
+		}
+	}
+
+	// Scope every assertion to this order's outbox event. Counting all rows in
+	// processed_events is racy because parallel tests publish to the same
+	// stream and this consumer processes their events too.
+	var eventID string
+	var eventAt time.Time
+	if err := s.Pool.QueryRow(ctx,
+		`SELECT event_id, created_at FROM outbox_events
+		  WHERE event_type = 'OrderCreated' AND aggregate_id = $1`,
+		checkoutResp.ID).Scan(&eventID, &eventAt); err != nil {
+		t.Fatalf("read order event: %v", err)
+	}
+
 	var outboxStatus string
 	var processedCount int
 	deadline := time.Now().Add(10 * time.Second)
-
 	for time.Now().Before(deadline) {
-		_ = s.Pool.QueryRow(ctx, `SELECT status FROM outbox_events WHERE event_type = 'OrderCreated' ORDER BY created_at DESC LIMIT 1`).Scan(&outboxStatus)
-		_ = s.Pool.QueryRow(ctx, `SELECT count(*) FROM processed_events WHERE consumer = 'e2e-group'`).Scan(&processedCount)
+		_ = s.Pool.QueryRow(ctx, `SELECT status FROM outbox_events WHERE event_id = $1`, eventID).Scan(&outboxStatus)
+		_ = s.Pool.QueryRow(ctx,
+			`SELECT count(*) FROM processed_events WHERE consumer = 'e2e-group' AND event_id = $1`,
+			eventID).Scan(&processedCount)
 
 		if outboxStatus == "published" && processedCount == 1 {
 			break
@@ -182,16 +209,12 @@ func TestE2E_EventingPipeline(t *testing.T) {
 		t.Fatalf("expected outbox status 'published', got %s", outboxStatus)
 	}
 	if processedCount != 1 {
-		t.Fatalf("expected 1 processed event, got %d", processedCount)
+		t.Fatalf("expected 1 processed event for %s, got %d", eventID, processedCount)
 	}
 
 	// Replaying an already-consumed window must be a no-op at the side-effect
 	// boundary: the event is republished, but processed_events dedupes it and
 	// the customer does not receive a second email.
-	var eventAt time.Time
-	if err := s.Pool.QueryRow(ctx, `SELECT created_at FROM outbox_events WHERE event_type = 'OrderCreated' ORDER BY created_at DESC LIMIT 1`).Scan(&eventAt); err != nil {
-		t.Fatalf("read event timestamp: %v", err)
-	}
 	replay := service.NewReplayService(outboxRepo, publisher)
 	republished, err := replay.Replay(ctx, eventAt.Add(-time.Second), eventAt.Add(time.Second))
 	if err != nil {
@@ -213,8 +236,10 @@ func TestE2E_EventingPipeline(t *testing.T) {
 	}
 
 	var afterReplay int
-	_ = s.Pool.QueryRow(ctx, `SELECT count(*) FROM processed_events WHERE consumer = 'e2e-group'`).Scan(&afterReplay)
+	_ = s.Pool.QueryRow(ctx,
+		`SELECT count(*) FROM processed_events WHERE consumer = 'e2e-group' AND event_id = $1`,
+		eventID).Scan(&afterReplay)
 	if afterReplay != 1 {
-		t.Fatalf("expected replay to be a no-op, processed count = %d", afterReplay)
+		t.Fatalf("expected replay to be a no-op for %s, processed count = %d", eventID, afterReplay)
 	}
 }
