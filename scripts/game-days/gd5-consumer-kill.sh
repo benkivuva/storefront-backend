@@ -10,6 +10,12 @@ BEFORE_EMAIL="$(psql_query "SELECT count(*) FROM processed_events WHERE consumer
 note "stopping the live consumer and publishing five events"
 "${COMPOSE[@]}" stop worker-email >/dev/null
 for _ in $(seq 1 5); do place_order; done
+# The relay publishes on a two-second tick, so wait for the stream to catch up
+# instead of sampling it immediately after the orders were placed.
+if ! wait_until "stream has the published events" 60 \
+  "[[ \"\$(redis_streams XLEN events:order)\" -ge 5 ]]"; then
+  CHECKS+=("FAIL stream did not receive the five events")
+fi
 STREAM_LEN="$(redis_streams XLEN events:order)"
 check_ge "stream has the published events" "$STREAM_LEN" "5"
 

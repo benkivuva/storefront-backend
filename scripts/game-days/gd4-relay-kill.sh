@@ -22,14 +22,26 @@ else
   CHECKS+=("FAIL could not find the relay container")
 fi
 
-for _ in $(seq 1 90); do
+# Wait for the kill to take effect, then start the relay explicitly. Relying on
+# Docker's exponential restart backoff makes the timing non-deterministic; the
+# explicit start is the local analogue of the orchestrator replacing the pod.
+for _ in $(seq 1 30); do
+  state="$("${COMPOSE[@]}" ps --format '{{.State}}' worker-relay)"
+  [[ "$state" != "running" ]] && break
+  sleep 1
+done
+"${COMPOSE[@]}" start worker-relay >/dev/null
+
+for _ in $(seq 1 60); do
   RELAY_ID="$("${COMPOSE[@]}" ps -q worker-relay)"
   [[ -n "$RELAY_ID" ]] && break
   sleep 1
 done
 check_ge "relay container is running again" "$("${COMPOSE[@]}" ps -q worker-relay | wc -l)" "1"
-wait_until "outbox drained after restart" 120 \
-  "[[ \"\$(psql_query \"SELECT count(*) FROM outbox_events WHERE status = 'pending';\")\" == \"0\" ]]"
+if ! wait_until "outbox drained after restart" 120 \
+  "[[ \"\$(psql_query \"SELECT count(*) FROM outbox_events WHERE status = 'pending';\")\" == \"0\" ]]"; then
+  CHECKS+=("FAIL outbox did not drain after the relay restart")
+fi
 
 DEAD="$(psql_query "SELECT count(*) FROM outbox_events WHERE status = 'dead';")"
 check_eq "no events were marked dead" "0" "$DEAD"
