@@ -66,6 +66,22 @@ func TestLoad_Defaults(t *testing.T) {
 	}
 }
 
+func TestLoad_LocalCORSDefaults(t *testing.T) {
+	c, err := Load()
+	if err != nil {
+		t.Fatalf("Load(): %v", err)
+	}
+	want := []string{"http://localhost:3000", "http://localhost:5173"}
+	if len(c.CORSAllowedOrigins) != len(want) {
+		t.Fatalf("CORSAllowedOrigins = %v, want %v", c.CORSAllowedOrigins, want)
+	}
+	for i := range want {
+		if c.CORSAllowedOrigins[i] != want[i] {
+			t.Errorf("CORSAllowedOrigins[%d] = %q, want %q", i, c.CORSAllowedOrigins[i], want[i])
+		}
+	}
+}
+
 func TestLoad_Overrides(t *testing.T) {
 	stagingEnv(t)
 	t.Setenv("HTTP_ADDR", ":18080")

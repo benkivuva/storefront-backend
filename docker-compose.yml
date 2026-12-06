@@ -14,6 +14,9 @@ x-app-env: &app-env
   ETIMS_MODE: mock
   ANALYTICS_MODE: mock
   DATASYNC_MODE: mock
+  # Nuxt dev server and Vite preview. Kept explicit so the local profile is
+  # self-documenting even though config.Load() also defaults these in local.
+  CORS_ALLOWED_ORIGINS: "http://localhost:3000,http://localhost:5173"
   LOG_LEVEL: info
   # The load campaign must not be shaped by the per-IP production defaults.
   # Rate limiting itself is covered by its own middleware and game-day tests.

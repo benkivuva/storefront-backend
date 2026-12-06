@@ -176,7 +176,11 @@ func Load() (*Config, error) {
 		c.DatabaseURL = "postgres://storefront:storefront@localhost:5432/storefront?sslmode=disable"
 	}
 	if len(c.CORSAllowedOrigins) == 0 && c.Env == EnvLocal {
-		c.CORSAllowedOrigins = []string{"http://localhost:3000"}
+		// Nuxt's default dev server is :3000; Vite previews on :5173.
+		c.CORSAllowedOrigins = []string{
+			"http://localhost:3000",
+			"http://localhost:5173",
+		}
 	}
 	if err := c.validate(); err != nil {
 		return nil, fmt.Errorf("config: %w", err)
