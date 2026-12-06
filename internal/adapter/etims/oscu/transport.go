@@ -17,7 +17,7 @@ import (
 
 const (
 	endpointSale       = "/api/v1/invoices/sale"
-	endpointCreditNote = "/api/v1/invoices/credit-note" //nolint:gosec // static URL path, not a credential
+	endpointCreditNote = "/api/v1/invoices/credit-note" // #nosec G101 -- static URL path, not a credential
 	endpointStatus     = "/api/v1/invoices/status"
 )
 
