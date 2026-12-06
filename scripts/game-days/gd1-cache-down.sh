@@ -8,7 +8,7 @@ note "warming the cache"
 for _ in $(seq 1 20); do
   curl -fsS -o /dev/null "$BASE_URL/api/v1/products?limit=20"
 done
-BEFORE_HITS="$(curl -fsS "$BASE_URL/metrics" | awk '/^cache_hits_total/ {print $2; exit}')"
+BEFORE_HITS="$(curl -fsS "$INTERNAL/metrics" | awk '/^cache_hits_total/ {print $2; exit}')"
 BEFORE_HITS="${BEFORE_HITS:-0}"
 
 note "stopping redis-cache"
@@ -27,7 +27,7 @@ wait_redis_cache
 for _ in $(seq 1 50); do
   curl -fsS -o /dev/null "$BASE_URL/api/v1/products?limit=20"
 done
-AFTER_HITS="$(curl -fsS "$BASE_URL/metrics" | awk '/^cache_hits_total/ {print $2; exit}')"
+AFTER_HITS="$(curl -fsS "$INTERNAL/metrics" | awk '/^cache_hits_total/ {print $2; exit}')"
 AFTER_HITS="${AFTER_HITS:-0}"
 
 check_eq "catalog stayed 200 with the cache down" "0" "$FAILURES"
