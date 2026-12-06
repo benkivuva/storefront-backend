@@ -1,5 +1,5 @@
 .RECIPEPREFIX = >
-.PHONY: test vet lint tidy fmt
+.PHONY: test vet lint tidy fmt up down logs demo mock frontend smoke seed
 
 test:
 > go test -race -cover ./...
@@ -17,13 +17,29 @@ fmt:
 > gofmt -l -w .
 
 up:
-> docker compose up -d --wait
+> ./scripts/local-stack.sh up
 
 down:
-> docker compose down
+> ./scripts/local-stack.sh down
 
 logs:
-> docker compose logs -f --tail=100
+> ./scripts/local-stack.sh logs
+
+# Frontend/mock backend. Starts the full local profile in mock payment, eTIMS,
+# analytics, and datasync mode, seeds the catalog and demo fixture, bootstraps
+# load users, and runs the smoke check.
+demo:
+> ./scripts/local-stack.sh up
+
+mock: demo
+frontend: demo
+
+smoke:
+> ./scripts/local-stack.sh smoke
+
+seed:
+> DATABASE_URL=$${DATABASE_URL:-postgres://storefront:storefront@localhost:5432/storefront?sslmode=disable} \
+>   go run ./cmd/seed -file testdata/catalog.csv
 
 MIGRATION_DATABASE_URL ?= postgres://storefront:storefront@localhost:5432/storefront?sslmode=disable
 

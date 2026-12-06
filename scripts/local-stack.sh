@@ -70,6 +70,7 @@ cmd_up() {
   "${COMPOSE[@]}" up -d
   wait_http "$INTERNAL/healthz"
   seed_if_empty
+  cmd_demo
   "$ROOT/scripts/bootstrap-fixtures.sh"
   cmd_smoke
 }
@@ -82,13 +83,33 @@ cmd_down() {
 cmd_reset() {
   require_env
   "${COMPOSE[@]}" down -v --remove-orphans
-  rm -f "$LOCAL_DIR/load.env" "$LOCAL_DIR/users.json"
+  rm -f "$LOCAL_DIR/load.env" "$LOCAL_DIR/users.json" "$LOCAL_DIR/frontend.env"
   log "volumes and fixtures removed"
 }
 
 cmd_seed() {
   require_env
   seed_if_empty
+}
+
+cmd_demo() {
+  require_env
+  DATABASE_URL="postgres://storefront:storefront@localhost:5432/storefront?sslmode=disable" \
+    go run ./cmd/seed -demo-only
+  local demo_id pending paid
+  demo_id="$(psql_query "SELECT id FROM users WHERE email = 'demo@example.test';")"
+  pending="$(psql_query "SELECT id FROM orders WHERE user_id = '$demo_id' AND status = 'PENDING_PAYMENT' ORDER BY created_at DESC LIMIT 1;")"
+  paid="$(psql_query "SELECT id FROM orders WHERE user_id = '$demo_id' AND status = 'PAID' ORDER BY created_at DESC LIMIT 1;")"
+  cat > "$LOCAL_DIR/frontend.env" <<EOF
+export API_BASE_URL=http://localhost:8080
+export DEMO_EMAIL=demo@example.test
+export DEMO_PASSWORD='Demo-Password-123!'
+export DEMO_USER_ID=$demo_id
+export DEMO_PENDING_ORDER_ID=$pending
+export DEMO_PAID_ORDER_ID=$paid
+EOF
+  chmod 600 "$LOCAL_DIR/frontend.env"
+  log "frontend demo fixture ready; source $LOCAL_DIR/frontend.env"
 }
 
 cmd_bootstrap() {
@@ -164,6 +185,7 @@ case "${1:-}" in
   down) cmd_down ;;
   reset) cmd_reset ;;
   seed) cmd_seed ;;
+  demo) cmd_demo ;;
   bootstrap) cmd_bootstrap ;;
   smoke) cmd_smoke ;;
   status) cmd_status ;;
@@ -178,6 +200,7 @@ usage: scripts/local-stack.sh <command>
   down       stop the stack, keep volumes
   reset      stop the stack and delete volumes and fixtures
   seed       seed the catalog if it is empty
+  demo       seed the frontend demo user, cart, pending and paid order
   bootstrap  create the load users, addresses, order and admin
   smoke      check the API, metrics, catalog and every worker
   status     show compose status
