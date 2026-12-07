@@ -2,10 +2,1313 @@ openapi: 3.1.0
 info:
   title: Storefront Backend API
   version: 1.0.0
-  description: The REST API for the Storefront.
+  summary: Production REST API for the Storefront storefront and admin console.
+  license:
+    name: Proprietary
+    identifier: LicenseRef-Proprietary
+  description: |
+    The Storefront API powers the customer storefront and the internal admin
+    console. This document is generated from the Go router, DTOs, and handlers
+    so every path, request body, status code, and error code matches the
+    service that is actually deployed.
+
+    ## Base URL
+
+    The public API listens on `:8080`. This document and ReDoc are served by
+    the internal listener on `:9090` at `/api/v1/docs` and
+    `/api/v1/openapi.yaml`; the internal listener also exposes `/healthz`,
+    `/readyz`, and `/metrics`. Frontend clients should call the public API
+    origin, not the internal documentation origin.
+
+    ## Authentication
+
+    Send the short-lived access token as `Authorization: Bearer <jwt>`.
+    Login and refresh also set an HttpOnly `refresh_token` cookie scoped to
+    `/api/v1/auth`. Refresh and logout additionally validate the `Origin` or
+    `Referer` header and return `403 FORBIDDEN` when it is not allow-listed.
+
+    ## Money
+
+    Every monetary amount is an integer in minor units (`price_minor`,
+    `total_minor`, `amount_minor`, and so on). `currency` is an ISO-4217 code,
+    currently `KES`. Never send or expect floating-point money.
+
+    ## Errors
+
+    Errors use RFC 7807 `application/problem+json` documents with a stable
+    `code` field. Branch on `code`, not on `title`, because titles are
+    human-readable and may change. Validation failures return `400`;
+    authentication failures return `401`; role and origin failures return
+    `403`; missing resources return `404`; state conflicts return `409`;
+    idempotency payload mismatches return `422`; rate limiting returns `429`
+    with `Retry-After`; upstream payment and analytics outages return `503`
+    with `Retry-After`.
+
+    ## Idempotency
+
+    `POST /checkout`, `POST /orders/{id}/payments`, and
+    `POST /admin/orders/{id}/refunds` require an `Idempotency-Key`. Retrying
+    with the same key and the same body replays the stored 2xx response.
+    Reusing a key with a different body returns `422 IDEMPOTENCY_MISMATCH`;
+    a concurrent request with the same key returns `409 REQUEST_IN_PROGRESS`.
+    Only successful responses are stored.
+
+    ## Concurrency
+
+    Product updates use optimistic concurrency. Send the product's current
+    `version` as `If-Match`. A stale version returns `409 CONFLICT`. Stock
+    adjustments are atomic and never allow available stock to go negative.
+
+    ## Observability
+
+    Every response includes `X-Request-ID`. Rate-limited endpoints also include
+    `X-RateLimit-Limit` and `X-RateLimit-Remaining`; `429` and `503` responses
+    include `Retry-After` in seconds. Send `X-Request-ID` or `traceparent` to
+    correlate a request with server logs and traces.
 servers:
   - url: http://localhost:8080
-    description: Local Development
+    description: Local development (public API)
+tags:
+  - name: Auth
+    description: Registration, login, token refresh, and logout.
+  - name: Profile
+    description: The authenticated user's profile, addresses, and sessions.
+  - name: Cart
+    description: The authenticated user's active shopping cart.
+  - name: Checkout
+    description: Convert the active cart into an order.
+  - name: Orders
+    description: Customer order history, cancellation, and refund visibility.
+  - name: Payments
+    description: Payment initiation and status polling.
+  - name: Catalog
+    description: Public product and category browsing.
+  - name: Admin
+    description: Admin-only catalog, payment, refund, tax, analytics, and privacy operations.
+  - name: Webhooks
+    description: Payment-provider callbacks. These endpoints are unauthenticated but verified by the adapter.
+security:
+  - BearerAuth: []
+
+paths:
+  /api/v1/auth/register:
+    post:
+      tags: [Auth]
+      operationId: register
+      summary: Register a customer account
+      description: |
+        Creates a customer account and returns the user record. Does not issue
+        an access token or refresh cookie; call `/auth/login` next.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegisterRequest' }
+      responses:
+        '201':
+          description: Account created.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RegisterResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      operationId: login
+      summary: Authenticate and start a session
+      description: |
+        Returns a short-lived access token and sets the HttpOnly
+        `refresh_token` cookie. Invalid credentials return `401
+        INVALID_CREDENTIALS`.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginRequest' }
+      responses:
+        '200':
+          description: Authenticated.
+          headers:
+            Set-Cookie: { $ref: '#/components/headers/SetCookie' }
+            X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LoginResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/auth/refresh:
+    post:
+      tags: [Auth]
+      operationId: refreshSession
+      summary: Rotate the refresh token
+      description: |
+        Requires the `refresh_token` cookie. Rotates the session and returns a
+        new access token and cookie. Reuse of an already-rotated token returns
+        `401 TOKEN_REUSED`. An expired token returns `401 TOKEN_EXPIRED`.
+        Requests with a present and unapproved `Origin`/`Referer` return `403`.
+      security:
+        - RefreshCookie: []
+      responses:
+        '200':
+          description: Session refreshed.
+          headers:
+            Set-Cookie: { $ref: '#/components/headers/SetCookie' }
+            X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LoginResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/auth/logout:
+    post:
+      tags: [Auth]
+      operationId: logout
+      summary: Revoke the current session and clear the cookie
+      description: |
+        Always returns `204` and clears the refresh cookie, even when no valid
+        cookie is present or revocation fails. A present and unapproved
+        `Origin`/`Referer` returns `403`.
+      security: []
+      responses:
+        '204':
+          description: Logged out; refresh cookie cleared.
+          headers:
+            Set-Cookie: { $ref: '#/components/headers/SetCookie' }
+            X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/me:
+    get:
+      tags: [Profile]
+      operationId: getMe
+      summary: Get the current user's profile
+      responses:
+        '200':
+          description: Current profile.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MeResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+    patch:
+      tags: [Profile]
+      operationId: updateMe
+      summary: Update the current user's name or phone
+      description: |
+        Omitted fields are left unchanged. Sending neither field returns `400
+        EMPTY_PATCH`. Sending `null` clears a field.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateMeRequest' }
+      responses:
+        '200':
+          description: Updated profile.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MeResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/me/addresses:
+    get:
+      tags: [Profile]
+      operationId: listAddresses
+      summary: List the current user's delivery addresses
+      responses:
+        '200':
+          description: Delivery addresses.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AddressesResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+    post:
+      tags: [Profile]
+      operationId: createAddress
+      summary: Create a delivery address
+      description: |
+        A user may keep at most 10 addresses; exceeding the limit returns `409
+        ADDRESS_LIMIT`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateAddressRequest' }
+      responses:
+        '201':
+          description: Address created.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Address' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/me/sessions:
+    get:
+      tags: [Profile]
+      operationId: listSessions
+      summary: List active sessions for the current user
+      description: |
+        Returns device and network metadata only. Token hashes are never
+        exposed.
+      responses:
+        '200':
+          description: Active sessions.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionsResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/me/sessions/{id}:
+    delete:
+      tags: [Profile]
+      operationId: revokeSession
+      summary: Revoke one of the current user's sessions
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '204':
+          description: Session revoked.
+          headers:
+            X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/cart:
+    get:
+      tags: [Cart]
+      operationId: getCart
+      summary: Get the active cart
+      description: |
+        Returns the active cart with product names, SKUs, line subtotals, and
+        the cart total. An empty cart is returned with an empty `items` array.
+      responses:
+        '200':
+          description: Active cart.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Cart' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/cart/items:
+    post:
+      tags: [Cart]
+      operationId: addCartItem
+      summary: Add a product to the cart
+      description: |
+        Adding an existing product increases its quantity. Quantities are
+        capped at 100 per item (`400 QUANTITY_LIMIT_EXCEEDED`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AddCartItemRequest' }
+      responses:
+        '204':
+          description: Item added.
+          headers:
+            X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/cart/items/{id}:
+    patch:
+      tags: [Cart]
+      operationId: updateCartItem
+      summary: Set the quantity of a product in the cart
+      description: |
+        `id` is the product ID, not a cart-line ID. Sending a quantity of zero
+        is invalid; use `DELETE` to remove the item.
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateCartItemRequest' }
+      responses:
+        '204':
+          description: Quantity updated.
+          headers:
+            X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+    delete:
+      tags: [Cart]
+      operationId: removeCartItem
+      summary: Remove a product from the cart
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '204':
+          description: Item removed.
+          headers:
+            X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/checkout:
+    post:
+      tags: [Checkout]
+      operationId: checkout
+      summary: Convert the active cart into an order
+      description: |
+        Validates address ownership, re-prices every line against current
+        product data, reserves stock, and creates a `PENDING_PAYMENT` order.
+        `expected_total_minor` must match the re-priced total including the flat
+        delivery fee; a mismatch returns `409 PRICE_CHANGED`. Insufficient stock
+        returns `409 INSUFFICIENT_STOCK`. The response is the created order.
+
+        `Idempotency-Key` is required. A replay with the same key and body
+        returns the original order.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CheckoutRequest' }
+      responses:
+        '201':
+          description: Order created.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/orders:
+    get:
+      tags: [Orders]
+      operationId: listOrders
+      summary: List the current user's orders
+      description: |
+        Returns all orders for the authenticated user, newest first. This route
+        does not expose pagination parameters; the service returns the user's
+        full order history.
+      responses:
+        '200':
+          description: Orders for the current user.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrdersResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/orders/{id}:
+    get:
+      tags: [Orders]
+      operationId: getOrder
+      summary: Get one of the current user's orders
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: Order detail.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/orders/{id}/cancel:
+    post:
+      tags: [Orders]
+      operationId: cancelOrder
+      summary: Cancel an order that is still awaiting payment
+      description: |
+        Only `PENDING_PAYMENT` orders can be cancelled. Stock reservations are
+        released atomically. Any other status returns `409
+        ORDER_NOT_CANCELLABLE`.
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: Order cancelled.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/orders/{id}/payments/status:
+    get:
+      tags: [Payments]
+      operationId: getPaymentStatus
+      summary: Poll the latest payment for an order
+      description: |
+        Returns the latest payment attempt for the order, including the
+        provider reference and a `next_action` hint for the client. Poll this
+        after a redirect or STK push until `status` is terminal.
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: Latest payment attempt.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PaymentStatus' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/orders/{id}/refunds:
+    get:
+      tags: [Orders]
+      operationId: listMyRefunds
+      summary: List refunds for one of the current user's orders
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: Refunds for the order.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RefundsResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/orders/{id}/payments:
+    post:
+      tags: [Payments]
+      operationId: initiatePayment
+      summary: Initiate a payment for an order
+      description: |
+        Routes by method: `card` and `airtel_money` go to Paystack; `mpesa`
+        goes to Daraja. Returns `202` with the internal payment ID, provider
+        reference, and a `next_action` describing how the client should
+        continue (`redirect` with a URL, or `await_prompt` for an STK push).
+
+        A provider timeout, 429, or 5xx leaves the payment `INITIATED` and
+        returns `503 PROVIDER_UNAVAILABLE`; retrying with the same
+        idempotency key is safe. A terminal provider rejection returns `502
+        PROVIDER_REJECTED`.
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/InitiatePaymentRequest' }
+      responses:
+        '202':
+          description: Payment initiated.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InitiatePaymentResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/products:
+    get:
+      tags: [Catalog]
+      operationId: listProducts
+      summary: List products
+      description: |
+        Public catalog search. An invalid `limit` falls back to `20` rather
+        than returning `400`. An invalid cursor returns `400 INVALID_CURSOR`
+        and an unsupported sort returns `400 INVALID_SORT`.
+
+        `cursor` is an RFC 3339 `created_at` value for `sort=newest` and an
+        integer offset for the other sorts. The response does not currently
+        include a next-page cursor; callers advance by reusing the last item's
+        sort key.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/CatalogLimit'
+        - $ref: '#/components/parameters/Cursor'
+        - name: category
+          in: query
+          description: Filter by category UUID.
+          schema: { type: string, format: uuid }
+        - name: q
+          in: query
+          description: Case-insensitive name/SKU search.
+          schema: { type: string }
+        - name: in_stock
+          in: query
+          description: When `true`, only products with available stock.
+          schema: { type: boolean, default: false }
+        - name: min_price
+          in: query
+          description: Minimum price in minor units.
+          schema: { type: integer, minimum: 0 }
+        - name: max_price
+          in: query
+          description: Maximum price in minor units.
+          schema: { type: integer, minimum: 0 }
+        - $ref: '#/components/parameters/ProductSort'
+      responses:
+        '200':
+          description: Product page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProductsResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/products/{id}:
+    get:
+      tags: [Catalog]
+      operationId: getProduct
+      summary: Get a product by ID
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: Product detail.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Product' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/categories:
+    get:
+      tags: [Catalog]
+      operationId: listCategories
+      summary: List product categories
+      security: []
+      responses:
+        '200':
+          description: All categories.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CategoriesResponse' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/admin/products:
+    post:
+      tags: [Admin]
+      operationId: adminCreateProduct
+      summary: Create a product
+      description: |
+        Creates a product in `KES` with the supplied tax class. A duplicate SKU
+        returns `409 CONFLICT`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateProductRequest' }
+      responses:
+        '201':
+          description: Product created.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Product' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/admin/products/{id}:
+    put:
+      tags: [Admin]
+      operationId: adminUpdateProduct
+      summary: Update a product
+      description: |
+        Requires `If-Match` with the product's current `version`. A missing or
+        non-integer value returns `400 MISSING_IF_MATCH`; a stale version
+        returns `409 CONFLICT`.
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateProductRequest' }
+      responses:
+        '200':
+          description: Product updated.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Product' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+    delete:
+      tags: [Admin]
+      operationId: adminDeleteProduct
+      summary: Delete a product
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '204':
+          description: Product deleted.
+          headers:
+            X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/admin/products/{id}/inventory:
+    post:
+      tags: [Admin]
+      operationId: adminAdjustStock
+      summary: Adjust a product's available stock
+      description: |
+        Applies an atomic stock movement. Positive deltas restock; negative
+        deltas are rejected if they would take available stock below zero.
+        This route does not require `If-Match`; the repository applies the
+        delta atomically and returns `409 INSUFFICIENT_STOCK` on underflow.
+
+        `reason` is one of `ORDER_RESERVE`, `ORDER_RELEASE`, `RESTOCK`,
+        `ADJUSTMENT`, or `SEED`.
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AdjustStockRequest' }
+      responses:
+        '204':
+          description: Stock adjusted.
+          headers:
+            X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/admin/products/low-stock:
+    get:
+      tags: [Admin]
+      operationId: adminListLowStock
+      summary: List products at or below their low-stock threshold
+      description: |
+        Returns a bare JSON array of inventory rows. This route does not accept
+        a `limit` parameter; the service returns every product currently at or
+        below its configured threshold.
+      responses:
+        '200':
+          description: Low-stock inventory rows.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/LowStockItem' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/admin/payments/orphaned:
+    get:
+      tags: [Admin]
+      operationId: adminListOrphanedPayments
+      summary: List orphaned payments awaiting reconciliation
+      description: |
+        An orphaned payment is a successful provider callback for an order that
+        was already cancelled or expired. Invalid `limit` values fall back to
+        `100`; the maximum is `500`.
+      parameters:
+        - $ref: '#/components/parameters/AdminLimit'
+      responses:
+        '200':
+          description: Orphaned payments.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrphanedPaymentsResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/admin/orders/{id}/refunds:
+    get:
+      tags: [Admin]
+      operationId: adminListOrderRefunds
+      summary: List all refunds for an order
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: Refunds for the order.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RefundsResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+    post:
+      tags: [Admin]
+      operationId: adminCreateRefund
+      summary: Issue a full or partial refund
+      description: |
+        Requires `Idempotency-Key`. The refundable balance is reserved under a
+        row lock, so concurrent partial refunds cannot exceed the captured
+        amount. A full refund moves the order to `REFUNDED`; a partial refund
+        leaves it `PAID`, `FULFILLING`, `SHIPPED`, or `DELIVERED`.
+
+        Returns `201` when a new refund is created and `200` when an
+        idempotent replay returns the original refund. Restocking is not
+        automatic. `amount_minor` must be positive.
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateRefundRequest' }
+      responses:
+        '200':
+          description: Idempotent replay of an existing refund.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Refund' }
+        '201':
+          description: Refund created.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Refund' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/admin/reconciliation/runs:
+    get:
+      tags: [Admin]
+      operationId: adminListReconciliationRuns
+      summary: List payment-reconciler sweeps
+      description: |
+        Invalid `limit` values fall back to `100`; the maximum is `500`.
+      parameters:
+        - $ref: '#/components/parameters/AdminLimit'
+      responses:
+        '200':
+          description: Reconciliation runs, newest first.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReconciliationRunsResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/admin/orders/{id}/tax-invoice:
+    get:
+      tags: [Admin]
+      operationId: adminGetOrderTaxInvoice
+      summary: Get the sale invoice and credit notes for an order
+      description: |
+        Returns the order-level eTIMS projection plus the sale invoice and any
+        credit notes. If no sale invoice exists, returns `404
+        TAX_INVOICE_NOT_FOUND`.
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: Order tax invoice.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrderTaxInvoice' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/admin/orders/{id}/tax-invoice/retry:
+    post:
+      tags: [Admin]
+      operationId: adminRetryOrderTaxInvoice
+      summary: Re-queue the sale invoice for an order
+      description: |
+        Moves a `FAILED` or `PAUSED` sale invoice back to `PENDING` and returns
+        the updated invoice with `202`. An already-issued invoice returns `409
+        TAX_INVOICE_ALREADY_ISSUED`; a non-retryable invoice returns `409
+        TAX_INVOICE_NOT_RETRYABLE`.
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '202':
+          description: Retry accepted.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaxInvoice' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/admin/tax-invoices:
+    get:
+      tags: [Admin]
+      operationId: adminListTaxInvoices
+      summary: List tax invoices with keyset pagination
+      description: |
+        Newest first. `next_cursor` is an RFC 3339 timestamp to pass back as
+        `cursor`; it is omitted when the page is not full. Invalid filters,
+        limits, or cursors return distinct `400` codes.
+      parameters:
+        - name: status
+          in: query
+          description: Filter by invoice status.
+          schema: { type: string, enum: [PENDING, ISSUED, FAILED, PAUSED] }
+        - name: kind
+          in: query
+          description: Filter by invoice kind.
+          schema: { type: string, enum: [SALE, CREDIT_NOTE] }
+        - $ref: '#/components/parameters/TaxInvoiceCursor'
+        - $ref: '#/components/parameters/TaxInvoiceLimit'
+      responses:
+        '200':
+          description: Invoice queue.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaxInvoiceListResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/admin/tax-invoices/{id}/retry:
+    post:
+      tags: [Admin]
+      operationId: adminRetryTaxInvoice
+      summary: Retry a specific sale invoice or credit note
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '202':
+          description: Retry accepted.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TaxInvoice' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/admin/analytics/sales:
+    get:
+      tags: [Admin]
+      operationId: adminSalesAnalytics
+      summary: Daily sales, tax, and refund metrics
+      description: |
+        Reads pre-aggregated warehouse marts. An omitted `range` defaults to
+        `7d`. The response includes the warehouse watermark (`data_as_of`) and
+        whether Redis served the payload (`cached`).
+      parameters:
+        - $ref: '#/components/parameters/AnalyticsRange'
+      responses:
+        '200':
+          description: Sales series.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SalesAnalyticsResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/admin/analytics/customers/top:
+    get:
+      tags: [Admin]
+      operationId: adminTopCustomers
+      summary: Top customers by spend
+      description: |
+        Customers are identified by pseudonymous user ID; no email or phone is
+        returned. `range` defaults to `7d`, `limit` defaults to `10`.
+      parameters:
+        - $ref: '#/components/parameters/AnalyticsRange'
+        - $ref: '#/components/parameters/AnalyticsLimit'
+      responses:
+        '200':
+          description: Top customers.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TopCustomersResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/admin/analytics/products/top:
+    get:
+      tags: [Admin]
+      operationId: adminTopProducts
+      summary: Top products by units and gross revenue
+      description: |
+        `range` defaults to `7d`, `limit` defaults to `10`.
+      parameters:
+        - $ref: '#/components/parameters/AnalyticsRange'
+        - $ref: '#/components/parameters/AnalyticsLimit'
+      responses:
+        '200':
+          description: Top products.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TopProductsResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/admin/users/{id}/export:
+    get:
+      tags: [Admin]
+      operationId: adminExportUserData
+      summary: Export all personal data for a user
+      description: |
+        Returns the profile, addresses, order headers and line snapshots,
+        payment references and amounts, refunds, and tax-invoice references.
+        Password hashes, refresh tokens, webhook secrets, provider payloads,
+        raw event bodies, and audit rows are never returned. The response is
+        sent with `Cache-Control: no-store`.
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: Data-subject export.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DataSubjectExport' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/admin/users/{id}/anonymise:
+    post:
+      tags: [Admin]
+      operationId: adminAnonymiseUser
+      summary: Erase direct identifiers for a user
+      description: |
+        Replaces the email with `anon+<user-id>@invalid`, sets the name to
+        `Anonymised`, clears the phone, deactivates the account, rotates the
+        password hash, deletes addresses and pending credential tokens, and
+        revokes refresh tokens in one transaction. Orders, payments, refunds,
+        and tax invoices are retained for financial and statutory records; the
+        audit row contains no PII.
+
+        Providing `Idempotency-Key` makes retries safe: a replay returns the
+        stored response instead of erasing twice. The header is optional for
+        this route.
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - $ref: '#/components/parameters/IdempotencyKeyOptional'
+      responses:
+        '200':
+          description: Anonymisation result. `anonymised` is `false` when the user was already anonymised.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AnonymiseResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/webhooks/mock:
+    post:
+      tags: [Webhooks]
+      operationId: receiveMockWebhook
+      summary: Mock provider callback (local development)
+      description: |
+        Accepts the mock adapter's unsigned JSON payload. The `simulate` field
+        lets tests force signature failures, amount/currency mismatches,
+        retryable provider errors, and ignored events. Events are deduplicated
+        by `event_id`.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MockWebhookPayload' }
+      responses:
+        '200':
+          description: Callback accepted or already processed.
+          headers:
+            X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/webhooks/{provider}:
+    post:
+      tags: [Webhooks]
+      operationId: receiveProviderWebhook
+      summary: Paystack or mock provider callback
+      description: |
+        Unauthenticated, but verified by the provider adapter. For `paystack`,
+        the raw body must carry a valid `x-paystack-signature` HMAC-SHA512
+        header. For `mock`, the body follows `MockWebhookPayload`. Events are
+        deduplicated by provider event ID.
+
+        A success callback for an order that was already cancelled or expired
+        marks the payment `ORPHANED` and emits a `PaymentOrphaned` event
+        instead of silently dropping it.
+      security: []
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          description: Provider adapter to verify the callback.
+          schema:
+            type: string
+            enum: [paystack, mock]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/PaystackWebhookPayload'
+                - $ref: '#/components/schemas/MockWebhookPayload'
+      responses:
+        '200':
+          description: Callback accepted or already processed.
+          headers:
+            X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/webhooks/daraja/{token}/stk:
+    post:
+      tags: [Webhooks]
+      operationId: receiveDarajaSTKCallback
+      summary: Daraja STK Push callback
+      description: |
+        Requires the secret path `token` to match
+        `DARAJA_CALLBACK_PATH_TOKEN`. When `DARAJA_ALLOWED_IPS` is configured,
+        the callback source IP must be allowed (`403 WEBHOOK_IP_NOT_ALLOWED`).
+        A `ResultCode` of `0` is not proof of payment: the adapter confirms the
+        `CheckoutRequestID` and amount with STK Query before marking a payment
+        successful.
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          description: Secret callback path token.
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DarajaSTKCallback' }
+      responses:
+        '200':
+          description: Callback accepted.
+          headers:
+            X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/webhooks/daraja/{token}/reversal-result:
+    post:
+      tags: [Webhooks]
+      operationId: receiveDarajaReversalResult
+      summary: Daraja refund (reversal) result callback
+      description: |
+        Receives the final result of a B2C reversal. The path token and source
+        IP checks are the same as the STK callback.
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          description: Secret callback path token.
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DarajaResultCallback' }
+      responses:
+        '200':
+          description: Result accepted.
+          headers:
+            X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+
+  /api/v1/webhooks/daraja/{token}/reversal-timeout:
+    post:
+      tags: [Webhooks]
+      operationId: receiveDarajaReversalTimeout
+      summary: Daraja refund (reversal) timeout callback
+      description: |
+        Receives the queue-timeout notification for a B2C reversal. The path
+        token and source IP checks are the same as the STK callback.
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          description: Secret callback path token.
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DarajaResultCallback' }
+      responses:
+        '200':
+          description: Timeout accepted.
+          headers:
+            X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
 
 components:
   securitySchemes:
@@ -13,194 +1316,818 @@ components:
       type: http
       scheme: bearer
       bearerFormat: JWT
+      description: Short-lived access token returned by login and refresh.
+    RefreshCookie:
+      type: apiKey
+      in: cookie
+      name: refresh_token
+      description: |
+        HttpOnly, SameSite=Strict refresh-token cookie scoped to
+        `/api/v1/auth`. It is set by login and refresh and cleared by logout.
+
+  parameters:
+    ResourceID:
+      name: id
+      in: path
+      required: true
+      description: Resource identifier (UUID).
+      schema: { type: string, format: uuid }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: |
+        Client-generated key that uniquely identifies this request. Retrying
+        with the same key and body replays the stored 2xx response. A different
+        body with the same key returns `422 IDEMPOTENCY_MISMATCH`.
+      schema: { type: string, minLength: 1, maxLength: 255 }
+    IdempotencyKeyOptional:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: |
+        Optional client-generated key. When present, retries with the same key
+        and body replay the stored 2xx response.
+      schema: { type: string, minLength: 1, maxLength: 255 }
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true
+      description: |
+        Current product version for optimistic concurrency. The value is the
+        integer `version` returned by the product representation.
+      schema: { type: integer, minimum: 1 }
+    Cursor:
+      name: cursor
+      in: query
+      description: |
+        Pagination cursor. RFC 3339 `created_at` for `sort=newest`; an integer
+        offset for the other sorts.
+      schema: { type: string }
+    CatalogLimit:
+      name: limit
+      in: query
+      description: Page size. Invalid values fall back to 20.
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    AdminLimit:
+      name: limit
+      in: query
+      description: Page size. Invalid values fall back to 100.
+      schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+    TaxInvoiceLimit:
+      name: limit
+      in: query
+      description: Page size. Values outside 1–200 return `400 INVALID_LIMIT`.
+      schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+    TaxInvoiceCursor:
+      name: cursor
+      in: query
+      description: RFC 3339 timestamp from the previous `next_cursor`.
+      schema: { type: string, format: date-time }
+    AnalyticsRange:
+      name: range
+      in: query
+      description: Rolling analytics window. Omitted values default to 7d.
+      schema:
+        type: string
+        enum: [1d, 7d, 30d, 90d]
+        default: 7d
+    AnalyticsLimit:
+      name: limit
+      in: query
+      description: Number of rows. Values outside 1–50 return `400 ANALYTICS_LIMIT_INVALID`.
+      schema: { type: integer, minimum: 1, maximum: 50, default: 10 }
+    ProductSort:
+      name: sort
+      in: query
+      description: Sort order. Unsupported values return `400 INVALID_SORT`.
+      schema:
+        type: string
+        enum: [newest, price_asc, price_desc, name_asc]
+        default: newest
+
+  headers:
+    XRequestID:
+      description: Correlation identifier echoed from the request or generated by the server.
+      schema: { type: string }
+    XRateLimitLimit:
+      description: Request quota for the current window.
+      schema: { type: integer, minimum: 0 }
+    XRateLimitRemaining:
+      description: Remaining requests in the current window.
+      schema: { type: integer, minimum: 0 }
+    RetryAfter:
+      description: Seconds to wait before retrying.
+      schema: { type: integer, minimum: 1 }
+    SetCookie:
+      description: |
+        Refresh-token cookie (`refresh_token`), HttpOnly, SameSite=Strict, and
+        scoped to `/api/v1/auth`. Login and refresh set it; logout clears it.
+      schema: { type: string }
+
+  responses:
+    BadRequest:
+      description: |
+        Malformed JSON, an unknown field, an invalid identifier, or a
+        validation failure. Common codes include `INVALID_REQUEST`,
+        `INVALID_ID`, `INVALID_EMAIL`, `INVALID_PHONE`, `INVALID_QUANTITY`,
+        `QUANTITY_LIMIT_EXCEEDED`, `EMPTY_CART`, `EMPTY_PATCH`,
+        `MISSING_IF_MATCH`, `INVALID_STOCK_REASON`, and `INVALID_SORT`.
+      headers:
+        X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unauthorized:
+      description: |
+        Missing, malformed, or expired access token, invalid credentials, or a
+        missing/expired/reused refresh token. Codes include `UNAUTHORIZED`,
+        `INVALID_CREDENTIALS`, `TOKEN_EXPIRED`, and `TOKEN_REUSED`.
+      headers:
+        X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Forbidden:
+      description: |
+        The authenticated user lacks the required role, or a refresh/logout
+        request carried a present and unapproved `Origin`/`Referer`. Codes
+        include `FORBIDDEN` and `WEBHOOK_IP_NOT_ALLOWED`.
+      headers:
+        X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    NotFound:
+      description: |
+        The requested resource does not exist or is not visible to the caller.
+        Common codes include `NOT_FOUND`, `ITEM_NOT_FOUND`,
+        `PAYMENT_NOT_FOUND`, `REFUND_NOT_FOUND`, and
+        `TAX_INVOICE_NOT_FOUND`.
+      headers:
+        X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Conflict:
+      description: |
+        The request conflicts with current state. Codes include `EMAIL_TAKEN`,
+        `ADDRESS_LIMIT`, `PRICE_CHANGED`, `INSUFFICIENT_STOCK`,
+        `ORDER_NOT_PAYABLE`, `ORDER_EXPIRED`, `ORDER_NOT_CANCELLABLE`,
+        `PAYMENT_ALREADY_OPEN`, `PAYMENT_METHOD_UNAVAILABLE`,
+        `REFUND_NOT_ALLOWED`, `REFUND_EXCEEDS_PAYMENT`, `AMOUNT_MISMATCH`,
+        `CURRENCY_MISMATCH`, `TAX_INVOICE_NOT_RETRYABLE`,
+        `TAX_INVOICE_ALREADY_ISSUED`, and `REQUEST_IN_PROGRESS`.
+      headers:
+        X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    UnprocessableEntity:
+      description: |
+        The idempotency key was reused with a different request body
+        (`IDEMPOTENCY_MISMATCH`), or the payment provider does not support
+        refunds (`REFUND_UNSUPPORTED`).
+      headers:
+        X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    PayloadTooLarge:
+      description: |
+        The request body exceeded the route limit (`BODY_TOO_LARGE`). The
+        problem document includes `max_bytes`.
+      headers:
+        X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    UnsupportedMediaType:
+      description: |
+        JSON endpoints require `Content-Type: application/json`
+        (`UNSUPPORTED_MEDIA_TYPE`).
+      headers:
+        X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    TooManyRequests:
+      description: |
+        The caller exceeded a per-route rate limit (`RATE_LIMITED`). Use
+        `Retry-After` before retrying.
+      headers:
+        Retry-After: { $ref: '#/components/headers/RetryAfter' }
+        X-RateLimit-Limit: { $ref: '#/components/headers/XRateLimitLimit' }
+        X-RateLimit-Remaining: { $ref: '#/components/headers/XRateLimitRemaining' }
+        X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    BadGateway:
+      description: |
+        The payment provider rejected the request terminally
+        (`PROVIDER_REJECTED`). Do not retry unchanged; inspect the provider
+        response and the payment record.
+      headers:
+        X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    ServiceUnavailable:
+      description: |
+        A dependency is temporarily unavailable. Common codes are
+        `PROVIDER_UNAVAILABLE`, `ANALYTICS_UNAVAILABLE`, and
+        `RATE_LIMITER_UNAVAILABLE`. Payment attempts stay `INITIATED` when the
+        provider is unavailable, so a retry with the same idempotency key is
+        safe.
+      headers:
+        Retry-After: { $ref: '#/components/headers/RetryAfter' }
+        X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    InternalServerError:
+      description: |
+        An unexpected server error occurred (`INTERNAL`). The response never
+        exposes internal error details; quote `X-Request-ID` when reporting it.
+      headers:
+        X-Request-ID: { $ref: '#/components/headers/XRequestID' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
 
   schemas:
     Problem:
       type: object
+      description: RFC 7807 problem document.
+      required: [type, title, status, code]
       properties:
-        type: { type: string }
-        title: { type: string }
-        status: { type: integer }
-        code: { type: string }
-    
+        type:
+          type: string
+          description: Always `about:blank` today.
+          example: about:blank
+        title:
+          type: string
+          description: Human-readable summary. May change without notice.
+          example: invalid request body
+        status:
+          type: integer
+          format: int32
+          description: HTTP status code duplicated in the body.
+          example: 400
+        code:
+          type: string
+          description: Stable machine-readable error code.
+          example: INVALID_REQUEST
+        max_bytes:
+          type: integer
+          format: int64
+          description: Present only on `BODY_TOO_LARGE` responses.
+      additionalProperties: true
+
     User:
       type: object
+      required: [id, email, role, is_email_verified, created_at]
       properties:
         id: { type: string, format: uuid }
         email: { type: string, format: email }
         name: { type: string }
         role: { type: string, enum: [customer, admin] }
-        phone: { type: string }
+        phone:
+          type: string
+          description: E.164 phone number. Omitted when empty.
+          example: '+254712345678'
         is_email_verified: { type: boolean }
         created_at: { type: string, format: date-time }
 
+    RegisterRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password:
+          type: string
+          minLength: 8
+          maxLength: 128
+          description: At least 8 characters. Common passwords are rejected.
+        name: { type: string }
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string }
+
+    RegisterResponse:
+      type: object
+      required: [user]
+      properties:
+        user: { $ref: '#/components/schemas/User' }
+
+    LoginResponse:
+      type: object
+      required: [access_token, user]
+      properties:
+        access_token:
+          type: string
+          description: Short-lived bearer access token.
+        user: { $ref: '#/components/schemas/User' }
+
+    UpdateMeRequest:
+      type: object
+      description: At least one field must be present.
+      properties:
+        name:
+          type: [string, 'null']
+          description: New display name. `null` clears it.
+        phone:
+          type: [string, 'null']
+          description: New E.164 phone number. `null` clears it.
+      additionalProperties: false
+
+    MeResponse:
+      type: object
+      required: [user]
+      properties:
+        user: { $ref: '#/components/schemas/User' }
+
     Address:
       type: object
+      required: [id, recipient, phone, line1, town, created_at]
       properties:
         id: { type: string, format: uuid }
         recipient: { type: string }
-        phone: { type: string }
+        phone:
+          type: string
+          description: E.164 phone number.
+          example: '+254712345678'
         line1: { type: string }
         line2: { type: string }
         town: { type: string }
         county: { type: string }
+        notes: { type: string }
+        created_at: { type: string, format: date-time }
 
-    Product:
+    CreateAddressRequest:
       type: object
+      required: [recipient, phone, line1, town]
+      properties:
+        recipient: { type: string, maxLength: 120 }
+        phone: { type: string, example: '+254712345678' }
+        line1: { type: string, maxLength: 200 }
+        line2: { type: string, maxLength: 200 }
+        town: { type: string, maxLength: 120 }
+        county: { type: string, maxLength: 120 }
+        notes: { type: string, maxLength: 500 }
+      additionalProperties: false
+
+    AddressesResponse:
+      type: object
+      required: [addresses]
+      properties:
+        addresses:
+          type: array
+          items: { $ref: '#/components/schemas/Address' }
+
+    Session:
+      type: object
+      required: [id, created_at, expires_at]
       properties:
         id: { type: string, format: uuid }
-        sku: { type: string }
-        name: { type: string }
-        description: { type: string }
-        category_id: { type: string, format: uuid }
-        price_minor: { type: integer }
-        currency: { type: string, example: KES }
-        tax_class: { type: string, enum: [STANDARD_16, ZERO_RATED, EXEMPT] }
-        etims_item_code: { type: string }
-        version: { type: integer }
+        user_agent: { type: string }
+        ip: { type: string }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+
+    SessionsResponse:
+      type: object
+      required: [sessions]
+      properties:
+        sessions:
+          type: array
+          items: { $ref: '#/components/schemas/Session' }
 
     CartItem:
       type: object
+      required: [product_id, product_name, sku, quantity, unit_price_minor, subtotal_minor, currency]
       properties:
         product_id: { type: string, format: uuid }
-        quantity: { type: integer }
-        unit_price_minor: { type: integer }
+        product_name: { type: string }
+        sku: { type: string }
+        quantity: { type: integer, minimum: 1, maximum: 100 }
+        unit_price_minor: { type: integer, format: int64, minimum: 0 }
+        subtotal_minor: { type: integer, format: int64, minimum: 0 }
+        currency: { type: string, example: KES }
 
     Cart:
       type: object
+      required: [cart_id, items, total_minor, currency]
       properties:
-        id: { type: string, format: uuid }
+        cart_id: { type: string, format: uuid }
         items:
           type: array
           items: { $ref: '#/components/schemas/CartItem' }
+        total_minor: { type: integer, format: int64, minimum: 0 }
+        currency: { type: string, example: KES }
+
+    AddCartItemRequest:
+      type: object
+      required: [product_id, quantity]
+      properties:
+        product_id: { type: string, format: uuid }
+        quantity: { type: integer, minimum: 1, maximum: 100 }
+      additionalProperties: false
+
+    UpdateCartItemRequest:
+      type: object
+      required: [quantity]
+      properties:
+        quantity: { type: integer, minimum: 1, maximum: 100 }
+      additionalProperties: false
+
+    CheckoutRequest:
+      type: object
+      required: [address_id, expected_total_minor]
+      properties:
+        address_id: { type: string, format: uuid }
+        expected_total_minor:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Cart total plus delivery fee, in minor units.
+      additionalProperties: false
+
+    OrderItem:
+      type: object
+      required: [product_id, sku, product_name, quantity, unit_price_minor, tax_class, tax_rate_bp, line_vat_minor, line_gross_minor]
+      properties:
+        product_id: { type: string, format: uuid }
+        sku: { type: string }
+        product_name: { type: string }
+        quantity: { type: integer, minimum: 1 }
+        unit_price_minor: { type: integer, format: int64, minimum: 0 }
+        tax_class: { type: string, enum: [STANDARD_16, ZERO_RATED, EXEMPT] }
+        tax_rate_bp: { type: integer, description: Tax rate in basis points. }
+        line_vat_minor: { type: integer, format: int64, minimum: 0 }
+        line_gross_minor: { type: integer, format: int64, minimum: 0 }
 
     Order:
       type: object
+      required: [id, order_number, status, subtotal_minor, tax_minor, delivery_fee_minor, total_minor, currency, items, payment_expires_at, created_at]
       properties:
         id: { type: string, format: uuid }
         order_number: { type: integer, format: int64 }
-        status: { type: string, enum: [PENDING_PAYMENT, PAID, FULFILLING, SHIPPED, DELIVERED, CANCELLED, REFUND_PENDING, REFUNDED] }
-        subtotal_minor: { type: integer }
-        tax_minor: { type: integer }
-        delivery_fee_minor: { type: integer }
-        total_minor: { type: integer }
-        currency: { type: string }
-        payment_expires_at: { type: string, format: date-time }
+        status:
+          type: string
+          enum: [PENDING_PAYMENT, PAID, FULFILLING, SHIPPED, DELIVERED, CANCELLED, REFUND_PENDING, REFUNDED]
+        subtotal_minor: { type: integer, format: int64, minimum: 0 }
+        tax_minor: { type: integer, format: int64, minimum: 0 }
+        delivery_fee_minor: { type: integer, format: int64, minimum: 0 }
+        total_minor: { type: integer, format: int64, minimum: 0 }
+        currency: { type: string, example: KES }
         items:
           type: array
-          items:
-            type: object
-            properties:
-              product_id: { type: string, format: uuid }
-              sku: { type: string }
-              product_name: { type: string }
-              quantity: { type: integer }
-              unit_price_minor: { type: integer }
-              tax_class: { type: string, enum: [STANDARD_16, ZERO_RATED, EXEMPT] }
-              tax_rate_bp: { type: integer }
-              line_vat_minor: { type: integer }
-              line_gross_minor: { type: integer }
+          items: { $ref: '#/components/schemas/OrderItem' }
+        payment_expires_at: { type: string, format: date-time }
         created_at: { type: string, format: date-time }
 
-    Payment:
+    OrdersResponse:
       type: object
+      required: [orders]
       properties:
-        payment_id: { type: string, format: uuid, description: Our internal payment UUID. }
-        provider_reference: { type: string, description: Reference the payment provider uses for callbacks. }
-        provider: { type: string, enum: [paystack, mpesa_daraja, mock], example: mock }
-        order_id: { type: string, format: uuid }
+        orders:
+          type: array
+          items: { $ref: '#/components/schemas/Order' }
+
+    NextAction:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          description: |
+            Client hint: `redirect` (open `url`), `await_prompt` (wait for an
+            STK push on the phone), or `none`.
+          example: redirect
+        url:
+          type: string
+          format: uri
+          description: Present when `type` is `redirect`.
+
+    InitiatePaymentRequest:
+      type: object
+      required: [method]
+      properties:
         method: { type: string, enum: [card, mpesa, airtel_money] }
-        status: { type: string, enum: [INITIATED, PENDING, SUCCEEDED, FAILED, EXPIRED, ORPHANED] }
-        amount_minor: { type: integer }
-        currency: { type: string }
+        phone:
+          type: string
+          description: Required for mobile money (`mpesa`, `airtel_money`).
+          example: '+254712345678'
+      additionalProperties: false
+
+    InitiatePaymentResponse:
+      type: object
+      required: [payment_id, status, next_action]
+      properties:
+        payment_id: { type: string, format: uuid }
+        provider_reference:
+          type: string
+          description: Reference the provider uses for callbacks.
+        provider: { type: string, enum: [paystack, mpesa_daraja, mock] }
+        status: { type: string, enum: [PENDING] }
+        next_action: { $ref: '#/components/schemas/NextAction' }
+
+    PaymentStatus:
+      type: object
+      required: [payment_id, order_id, provider, method, status, amount_minor, currency, created_at, updated_at, next_action]
+      properties:
+        payment_id: { type: string, format: uuid }
+        order_id: { type: string, format: uuid }
+        provider: { type: string, enum: [paystack, mpesa_daraja, mock] }
+        provider_reference: { type: string }
+        method: { type: string, enum: [card, mpesa, airtel_money] }
+        status:
+          type: string
+          enum: [INITIATED, PENDING, SUCCEEDED, FAILED, EXPIRED, ORPHANED, REFUNDED]
+        amount_minor: { type: integer, format: int64, minimum: 0 }
+        currency: { type: string, example: KES }
         failure_reason: { type: string }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+        next_action: { $ref: '#/components/schemas/NextAction' }
 
     Refund:
       type: object
+      required: [refund_id, payment_id, order_id, amount_minor, currency, status, created_at, updated_at]
       properties:
         refund_id: { type: string, format: uuid }
         payment_id: { type: string, format: uuid }
         order_id: { type: string, format: uuid }
-        amount_minor: { type: integer }
-        currency: { type: string }
-        status: { type: string, enum: [PENDING, SUCCEEDED, FAILED] }
+        amount_minor: { type: integer, format: int64, minimum: 0 }
+        currency: { type: string, example: KES }
+        status: { type: string, enum: [REQUESTED, PENDING, SUCCEEDED, FAILED] }
         provider_reference: { type: string }
         reason: { type: string }
         failure_reason: { type: string }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
 
-    TaxInvoice:
+    RefundsResponse:
       type: object
+      required: [refunds]
+      properties:
+        refunds:
+          type: array
+          items: { $ref: '#/components/schemas/Refund' }
+
+    OrphanedPaymentsResponse:
+      type: object
+      required: [payments]
+      properties:
+        payments:
+          type: array
+          items: { $ref: '#/components/schemas/PaymentStatus' }
+
+    CreateRefundRequest:
+      type: object
+      required: [amount_minor]
+      properties:
+        amount_minor:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Refund amount in minor units. Must be positive.
+        reason: { type: string, maxLength: 500 }
+      additionalProperties: false
+
+    Product:
+      type: object
+      required: [id, sku, name, price_minor, currency, tax_class, version, created_at]
       properties:
         id: { type: string, format: uuid }
-        invoice_number: { type: integer, description: Stable internal number reused across provider retries. }
+        sku: { type: string }
+        name: { type: string }
+        description: { type: string }
+        category_id:
+          type: string
+          format: uuid
+          description: Omitted when the product has no category.
+        price_minor: { type: integer, format: int64, minimum: 0 }
+        currency: { type: string, example: KES }
+        tax_class: { type: string, enum: [STANDARD_16, ZERO_RATED, EXEMPT] }
+        etims_item_code: { type: string }
+        version:
+          type: integer
+          description: Optimistic-concurrency version. Send as `If-Match` on update.
+        created_at: { type: string, format: date-time }
+
+    ProductsResponse:
+      type: object
+      required: [products]
+      properties:
+        products:
+          type: array
+          items: { $ref: '#/components/schemas/Product' }
+
+    Category:
+      type: object
+      required: [id, slug, name]
+      properties:
+        id: { type: string, format: uuid }
+        parent_id:
+          type: string
+          format: uuid
+          description: Omitted for root categories.
+        slug: { type: string }
+        name: { type: string }
+
+    CategoriesResponse:
+      type: object
+      required: [categories]
+      properties:
+        categories:
+          type: array
+          items: { $ref: '#/components/schemas/Category' }
+
+    LowStockItem:
+      type: object
+      required: [product_id, available, threshold, updated_at]
+      properties:
+        product_id: { type: string, format: uuid }
+        available: { type: integer }
+        threshold: { type: integer }
+        updated_at: { type: string, format: date-time }
+
+    CreateProductRequest:
+      type: object
+      required: [sku, name, price_minor, tax_class]
+      properties:
+        sku: { type: string, maxLength: 64 }
+        name: { type: string, maxLength: 200 }
+        description: { type: string, maxLength: 2000 }
+        category_id:
+          type: string
+          format: uuid
+          description: Optional category. Omit or send an empty string for none.
+        price_minor: { type: integer, format: int64, minimum: 0 }
+        tax_class: { type: string, enum: [STANDARD_16, ZERO_RATED, EXEMPT] }
+        etims_item_code: { type: string, maxLength: 64 }
+      additionalProperties: false
+
+    UpdateProductRequest:
+      type: object
+      required: [name, price_minor, tax_class]
+      properties:
+        name: { type: string, maxLength: 200 }
+        description: { type: string, maxLength: 2000 }
+        category_id:
+          type: string
+          format: uuid
+          description: Optional category. Omit or send an empty string for none.
+        price_minor: { type: integer, format: int64, minimum: 0 }
+        tax_class: { type: string, enum: [STANDARD_16, ZERO_RATED, EXEMPT] }
+        etims_item_code: { type: string, maxLength: 64 }
+      additionalProperties: false
+
+    AdjustStockRequest:
+      type: object
+      required: [delta, reason]
+      properties:
+        delta:
+          type: integer
+          description: Positive to add stock, negative to remove.
+        reason:
+          type: string
+          enum: [ORDER_RESERVE, ORDER_RELEASE, RESTOCK, ADJUSTMENT, SEED]
+      additionalProperties: false
+
+    ReconciliationRun:
+      type: object
+      required: [id, provider, window_start, window_end, matched_count, missing_count, drift_minor, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        provider: { type: string, example: paystack }
+        window_start: { type: string, format: date-time }
+        window_end: { type: string, format: date-time }
+        matched_count: { type: integer }
+        missing_count: { type: integer }
+        drift_minor: { type: integer, format: int64 }
+        details: { type: string }
+        created_at: { type: string, format: date-time }
+
+    ReconciliationRunsResponse:
+      type: object
+      required: [runs]
+      properties:
+        runs:
+          type: array
+          items: { $ref: '#/components/schemas/ReconciliationRun' }
+
+    TaxInvoice:
+      type: object
+      required: [id, invoice_number, order_id, kind, status, currency, amount_minor, tax_minor, attempts, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        invoice_number:
+          type: integer
+          format: int64
+          description: Stable internal number reused across provider retries.
         order_id: { type: string, format: uuid }
-        refund_id: { type: string, format: uuid }
+        refund_id:
+          type: string
+          format: uuid
+          description: Present only for credit notes.
         kind: { type: string, enum: [SALE, CREDIT_NOTE] }
         status: { type: string, enum: [PENDING, ISSUED, FAILED, PAUSED] }
         currency: { type: string, example: KES }
-        amount_minor: { type: integer, description: Gross amount in VAT-inclusive minor units }
-        tax_minor: { type: integer, description: VAT contained in amount_minor. }
+        amount_minor:
+          type: integer
+          format: int64
+          description: Gross amount in VAT-inclusive minor units.
+        tax_minor:
+          type: integer
+          format: int64
+          description: VAT contained in `amount_minor`.
         provider_reference: { type: string }
         provider_invoice_number: { type: string }
         receipt_signature: { type: string }
         qr_payload: { type: string }
-        attempts: { type: integer }
+        attempts: { type: integer, minimum: 0 }
         next_attempt_at: { type: string, format: date-time }
         last_error: { type: string }
         issued_at: { type: string, format: date-time }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
 
+    TaxInvoiceListResponse:
+      type: object
+      required: [invoices]
+      properties:
+        invoices:
+          type: array
+          items: { $ref: '#/components/schemas/TaxInvoice' }
+        next_cursor:
+          type: string
+          format: date-time
+          description: Omitted when the page is not full.
+
     OrderTaxInvoice:
       type: object
+      required: [order_id, etims_status, sale, credit_notes]
       properties:
         order_id: { type: string, format: uuid }
         etims_status:
           type: string
           enum: [NOT_REQUIRED, PENDING, ISSUED, FAILED, PAUSED, CREDIT_NOTED]
-        sale: { $ref: '#/components/schemas/TaxInvoice' }
+        sale:
+          oneOf:
+            - $ref: '#/components/schemas/TaxInvoice'
+            - type: 'null'
         credit_notes:
           type: array
           items: { $ref: '#/components/schemas/TaxInvoice' }
 
     SalesPoint:
       type: object
+      required: [date, orders_count, gross_minor, tax_minor, refunds_minor, net_minor, currency]
       properties:
-        date: { type: string, format: date }
-        orders_count: { type: integer }
-        gross_minor: { type: integer }
-        tax_minor: { type: integer }
-        refunds_minor: { type: integer }
-        net_minor: { type: integer }
-        currency: { type: string }
+        date: { type: string, format: date-time }
+        orders_count: { type: integer, format: int64 }
+        gross_minor: { type: integer, format: int64 }
+        tax_minor: { type: integer, format: int64 }
+        refunds_minor: { type: integer, format: int64 }
+        net_minor: { type: integer, format: int64 }
+        currency: { type: string, example: KES }
 
     TopCustomer:
       type: object
+      required: [user_id, orders_count, gross_minor, currency]
       properties:
-        user_id: { type: string, format: uuid, description: Pseudonymous customer key; never an email or phone. }
-        orders_count: { type: integer }
-        gross_minor: { type: integer }
-        currency: { type: string }
+        user_id:
+          type: string
+          description: Pseudonymous customer key; never an email or phone.
+        orders_count: { type: integer, format: int64 }
+        gross_minor: { type: integer, format: int64 }
+        currency: { type: string, example: KES }
 
     TopProduct:
       type: object
+      required: [product_id, sku, name, units, gross_minor, currency]
       properties:
         product_id: { type: string, format: uuid }
         sku: { type: string }
         name: { type: string }
-        units: { type: integer }
-        gross_minor: { type: integer }
-        currency: { type: string }
+        units: { type: integer, format: int64 }
+        gross_minor: { type: integer, format: int64 }
+        currency: { type: string, example: KES }
 
-    AnalyticsSalesResponse:
+    SalesAnalyticsResponse:
       type: object
+      required: [range, currency, data_as_of, generated_at, cached, points]
       properties:
         range: { type: string, enum: [1d, 7d, 30d, 90d] }
-        currency: { type: string }
+        currency: { type: string, example: KES }
         data_as_of: { type: string, format: date-time }
         generated_at: { type: string, format: date-time }
         cached: { type: boolean }
@@ -208,11 +2135,12 @@ components:
           type: array
           items: { $ref: '#/components/schemas/SalesPoint' }
 
-    AnalyticsTopCustomersResponse:
+    TopCustomersResponse:
       type: object
+      required: [range, currency, limit, data_as_of, generated_at, cached, customers]
       properties:
         range: { type: string, enum: [1d, 7d, 30d, 90d] }
-        currency: { type: string }
+        currency: { type: string, example: KES }
         limit: { type: integer }
         data_as_of: { type: string, format: date-time }
         generated_at: { type: string, format: date-time }
@@ -221,11 +2149,12 @@ components:
           type: array
           items: { $ref: '#/components/schemas/TopCustomer' }
 
-    AnalyticsTopProductsResponse:
+    TopProductsResponse:
       type: object
+      required: [range, currency, limit, data_as_of, generated_at, cached, products]
       properties:
         range: { type: string, enum: [1d, 7d, 30d, 90d] }
-        currency: { type: string }
+        currency: { type: string, example: KES }
         limit: { type: integer }
         data_as_of: { type: string, format: date-time }
         generated_at: { type: string, format: date-time }
@@ -236,6 +2165,7 @@ components:
 
     DataSubjectUser:
       type: object
+      required: [id, email, name, role, is_active, email_verified, created_at, updated_at]
       properties:
         id: { type: string, format: uuid }
         email: { type: string, format: email }
@@ -250,6 +2180,7 @@ components:
 
     DataSubjectAddress:
       type: object
+      required: [id, recipient, phone_e164, line1, town, created_at]
       properties:
         id: { type: string, format: uuid }
         recipient: { type: string }
@@ -263,12 +2194,13 @@ components:
 
     DataSubjectPayment:
       type: object
+      required: [id, provider, method, status, amount_minor, currency, created_at, updated_at]
       properties:
         id: { type: string, format: uuid }
         provider: { type: string }
         method: { type: string }
         status: { type: string }
-        amount_minor: { type: integer }
+        amount_minor: { type: integer, format: int64 }
         currency: { type: string }
         provider_reference: { type: string }
         provider_transaction_id: { type: string }
@@ -277,10 +2209,11 @@ components:
 
     DataSubjectRefund:
       type: object
+      required: [id, payment_id, amount_minor, currency, status, created_at, updated_at]
       properties:
         id: { type: string, format: uuid }
         payment_id: { type: string, format: uuid }
-        amount_minor: { type: integer }
+        amount_minor: { type: integer, format: int64 }
         currency: { type: string }
         status: { type: string }
         provider_reference: { type: string }
@@ -290,6 +2223,7 @@ components:
 
     DataSubjectInvoice:
       type: object
+      required: [id, order_id, kind, status, currency, amount_minor, tax_minor, created_at]
       properties:
         id: { type: string, format: uuid }
         order_id: { type: string, format: uuid }
@@ -297,8 +2231,8 @@ components:
         kind: { type: string, enum: [SALE, CREDIT_NOTE] }
         status: { type: string, enum: [PENDING, ISSUED, FAILED, PAUSED] }
         currency: { type: string }
-        amount_minor: { type: integer }
-        tax_minor: { type: integer }
+        amount_minor: { type: integer, format: int64 }
+        tax_minor: { type: integer, format: int64 }
         provider_reference: { type: string }
         provider_invoice_number: { type: string }
         issued_at: { type: string, format: date-time }
@@ -306,31 +2240,21 @@ components:
 
     DataSubjectOrder:
       type: object
+      required: [id, order_number, status, subtotal_minor, tax_minor, delivery_fee_minor, total_minor, currency, items, payment_expires_at, created_at, payments, refunds, tax_invoices]
       properties:
         id: { type: string, format: uuid }
         order_number: { type: integer, format: int64 }
         status: { type: string }
-        subtotal_minor: { type: integer }
-        tax_minor: { type: integer }
-        delivery_fee_minor: { type: integer }
-        total_minor: { type: integer }
+        subtotal_minor: { type: integer, format: int64 }
+        tax_minor: { type: integer, format: int64 }
+        delivery_fee_minor: { type: integer, format: int64 }
+        total_minor: { type: integer, format: int64 }
         currency: { type: string }
-        payment_expires_at: { type: string, format: date-time }
-        created_at: { type: string, format: date-time }
         items:
           type: array
-          items:
-            type: object
-            properties:
-              product_id: { type: string, format: uuid }
-              sku: { type: string }
-              product_name: { type: string }
-              quantity: { type: integer }
-              unit_price_minor: { type: integer }
-              tax_class: { type: string }
-              tax_rate_bp: { type: integer }
-              line_vat_minor: { type: integer }
-              line_gross_minor: { type: integer }
+          items: { $ref: '#/components/schemas/OrderItem' }
+        payment_expires_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
         payments:
           type: array
           items: { $ref: '#/components/schemas/DataSubjectPayment' }
@@ -343,6 +2267,7 @@ components:
 
     DataSubjectExport:
       type: object
+      required: [user, addresses, orders]
       properties:
         user: { $ref: '#/components/schemas/DataSubjectUser' }
         addresses:
@@ -354,697 +2279,116 @@ components:
 
     AnonymiseResponse:
       type: object
+      required: [user_id, anonymised]
       properties:
         user_id: { type: string, format: uuid }
-        anonymised: { type: boolean, description: False when the user was already anonymised. }
+        anonymised:
+          type: boolean
+          description: False when the user was already anonymised.
 
-    ReconciliationRun:
+    MockWebhookPayload:
       type: object
+      description: Unsigned payload accepted by the mock adapter.
       properties:
-        id: { type: string, format: uuid }
-        provider: { type: string }
-        window_start: { type: string, format: date-time }
-        window_end: { type: string, format: date-time }
-        matched_count: { type: integer }
-        missing_count: { type: integer }
-        drift_minor: { type: integer }
-        details: { type: string }
-        created_at: { type: string, format: date-time }
+        event_id:
+          type: string
+          description: Deduplication key. Reuse the same value when retrying.
+        reference:
+          type: string
+          description: Our `provider_reference` (or payment ID).
+        status: { type: string, enum: [PENDING, SUCCEEDED, FAILED] }
+        amount_minor: { type: integer, format: int64, minimum: 0 }
+        currency: { type: string, example: KES }
+        transaction_id: { type: string }
+        failure_reason: { type: string }
+        simulate:
+          type: string
+          enum: [invalid_signature, amount_mismatch, currency_mismatch, unknown_status, ignored, rate_limited, server_error, timeout]
+          description: Mock-only hook for exercising failure paths.
 
-paths:
-  /api/v1/auth/register:
-    post:
-      summary: Register a new user
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
+    PaystackWebhookPayload:
+      type: object
+      description: Raw Paystack event envelope, verified with `x-paystack-signature`.
+      required: [event, data]
+      properties:
+        event:
+          type: string
+          example: charge.success
+          description: |
+            Known events are `charge.success`, `charge.failed`,
+            `transfer.success`, `transfer.failed`, `refund.processed`, and
+            `refund.failed`. Unknown events are acknowledged and recorded.
+        data:
+          type: object
+          required: [id, reference, status, amount, currency]
+          properties:
+            id:
+              type: [string, integer]
+              description: Paystack transaction ID. May be numeric.
+            reference: { type: string }
+            status: { type: string }
+            amount: { type: integer, format: int64 }
+            currency: { type: string, example: KES }
+
+    DarajaSTKCallback:
+      type: object
+      required: [Body]
+      properties:
+        Body:
+          type: object
+          required: [stkCallback]
+          properties:
+            stkCallback:
+              type: object
+              required: [CheckoutRequestID, ResultCode]
+              properties:
+                MerchantRequestID: { type: string }
+                CheckoutRequestID: { type: string }
+                ResultCode:
+                  type: [string, integer]
+                  description: Safaricom result code. `0` means the request completed.
+                ResultDesc: { type: string }
+                CallbackMetadata:
+                  type: object
+                  properties:
+                    Item:
+                      type: array
+                      items:
+                        type: object
+                        required: [Name, Value]
+                        properties:
+                          Name: { type: string }
+                          Value:
+                            description: String or number depending on the item.
+                            oneOf:
+                              - type: string
+                              - type: number
+
+    DarajaResultCallback:
+      type: object
+      description: Safaricom Result envelope used for reversal results and timeouts.
+      required: [Result]
+      properties:
+        Result:
+          type: object
+          properties:
+            ResultType: { type: integer }
+            ResultCode: { type: integer }
+            ResultDesc: { type: string }
+            OriginatorConversationID: { type: string }
+            ConversationID: { type: string }
+            TransactionID: { type: string }
+            ResultParameters:
               type: object
               properties:
-                email: { type: string, format: email }
-                password: { type: string, minLength: 8 }
-                name: { type: string }
-      responses:
-        '201': { description: User created }
-        '409': { description: Email taken }
-
-  /api/v1/auth/login:
-    post:
-      summary: Authenticate a user
-      responses:
-        '200': { description: Login successful }
-        '401': { description: Invalid credentials }
-
-  /api/v1/me:
-    get:
-      summary: Get current user profile
-      security: [{ BearerAuth: [] }]
-      responses:
-        '200': { description: Profile retrieved }
-
-  /api/v1/me/addresses:
-    get:
-      summary: List user addresses
-      security: [{ BearerAuth: [] }]
-      responses:
-        '200': { description: Addresses retrieved }
-    post:
-      summary: Create a new address
-      security: [{ BearerAuth: [] }]
-      responses:
-        '201': { description: Address created }
-
-  /api/v1/cart:
-    get:
-      summary: Get active cart
-      security: [{ BearerAuth: [] }]
-      responses:
-        '200': { description: Cart retrieved }
-
-  /api/v1/cart/items:
-    post:
-      summary: Add item to cart
-      security: [{ BearerAuth: [] }]
-      responses:
-        '204': { description: Item added }
-
-  /api/v1/checkout:
-    post:
-      summary: Checkout cart
-      description: Requires Idempotency-Key header.
-      security: [{ BearerAuth: [] }]
-      parameters:
-        - in: header
-          name: Idempotency-Key
-          required: true
-          schema: { type: string }
-      responses:
-        '201': { description: Order created }
-        '409': { description: Price changed or out of stock }
-
-  /api/v1/orders:
-    get:
-      summary: List user orders
-      security: [{ BearerAuth: [] }]
-      parameters:
-        - in: query
-          name: limit
-          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
-        - in: query
-          name: cursor
-          schema: { type: string }
-      responses:
-        '200': { description: Orders retrieved }
-
-  /api/v1/orders/{id}:
-    get:
-      summary: Get one of the caller's orders
-      security: [{ BearerAuth: [] }]
-      parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string, format: uuid }
-      responses:
-        '200':
-          description: Order retrieved
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Order' }
-        '404': { description: Order not found }
-
-  /api/v1/products:
-    get:
-      summary: List products
-      parameters:
-        - in: query
-          name: limit
-          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
-        - in: query
-          name: cursor
-          description: RFC 3339 created_at for sort=newest; integer offset for other sorts.
-          schema: { type: string }
-        - in: query
-          name: category
-          schema: { type: string, format: uuid }
-        - in: query
-          name: q
-          schema: { type: string }
-        - in: query
-          name: in_stock
-          schema: { type: boolean }
-        - in: query
-          name: min_price
-          schema: { type: integer }
-        - in: query
-          name: max_price
-          schema: { type: integer }
-        - in: query
-          name: sort
-          schema: { type: string, enum: [newest, price_asc, price_desc, name_asc], default: newest }
-      responses:
-        '200': { description: Products retrieved }
-        '400': { description: Invalid cursor or sort }
-
-  /api/v1/admin/products:
-    post:
-      summary: Create a product (Admin only)
-      security: [{ BearerAuth: [] }]
-      responses:
-        '201': { description: Product created }
-        '403': { description: Forbidden }
-
-  /api/v1/admin/products/{id}/inventory:
-    post:
-      summary: Adjust product stock (Admin only)
-      description: Requires If-Match. Positive deltas restock, negative deltas are rejected below zero.
-      security: [{ BearerAuth: [] }]
-      parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string, format: uuid }
-        - in: header
-          name: If-Match
-          required: true
-          schema: { type: string }
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [delta, reason]
-              properties:
-                delta: { type: integer }
-                reason: { type: string, enum: [RESTOCK, ADJUSTMENT, DAMAGE, RETURN] }
-      responses:
-        '204': { description: Stock adjusted }
-        '409': { description: Insufficient stock or stale version }
-
-  /api/v1/admin/products/low-stock:
-    get:
-      summary: List products at or below their stock threshold (Admin only)
-      security: [{ BearerAuth: [] }]
-      parameters:
-        - in: query
-          name: limit
-          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
-      responses:
-        '200': { description: Low-stock products }
-        '403': { description: Forbidden }
-
-  /api/v1/admin/products/{id}:
-    put:
-      summary: Update a product (Admin only)
-      description: Requires If-Match header for optimistic concurrency.
-      security: [{ BearerAuth: [] }]
-      parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string, format: uuid }
-        - in: header
-          name: If-Match
-          required: true
-          schema: { type: string }
-      responses:
-        '200': { description: Product updated }
-        '400': { description: Missing or malformed If-Match }
-        '409': { description: Conflict (stale version) }
-
-  /api/v1/orders/{id}/payments:
-    post:
-      summary: Initiate a payment
-      description: |
-        Requires Idempotency-Key. Routes by method: card/airtel_money to
-        Paystack, mpesa to Daraja. Returns our payment_id and the provider
-        reference. A provider 429/5xx/timeout leaves the payment INITIATED and
-        returns 503; retrying is safe.
-      security: [{ BearerAuth: [] }]
-      parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string, format: uuid }
-        - in: header
-          name: Idempotency-Key
-          required: true
-          schema: { type: string }
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [method]
-              properties:
-                method: { type: string, enum: [card, mpesa, airtel_money] }
-                phone: { type: string, description: Required for mobile money. }
-      responses:
-        '202': { description: Payment initiated (next_action redirect or await_prompt) }
-        '409': { description: Order is not payable or a payment is already open }
-        '502': { description: Provider rejected the request terminally }
-        '503': { description: Provider unavailable; payment stays INITIATED }
-
-  /api/v1/orders/{id}/payments/status:
-    get:
-      summary: Poll the latest payment for an order
-      security: [{ BearerAuth: [] }]
-      parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string, format: uuid }
-      responses:
-        '200': { description: Latest payment }
-        '404': { description: Order or payment not found }
-
-  /api/v1/orders/{id}/refunds:
-    get:
-      summary: List refunds for one of the caller's orders
-      security: [{ BearerAuth: [] }]
-      parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string, format: uuid }
-      responses:
-        '200':
-          description: Refunds
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  refunds:
-                    type: array
-                    items: { $ref: '#/components/schemas/Refund' }
-        '404': { description: Order not found or not owned }
-
-  /api/v1/orders/{id}/cancel:
-    post:
-      summary: Cancel an order awaiting payment
-      description: Only PENDING_PAYMENT orders can be cancelled. Releases reserved stock atomically.
-      security: [{ BearerAuth: [] }]
-      parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string, format: uuid }
-      responses:
-        '200': { description: Order cancelled }
-        '409': { description: Order is not cancellable }
-
-  /api/v1/admin/payments/orphaned:
-    get:
-      summary: List orphaned payments awaiting reconciliation (Admin only)
-      security: [{ BearerAuth: [] }]
-      parameters:
-        - in: query
-          name: limit
-          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
-      responses:
-        '200':
-          description: Orphaned payments
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  payments:
-                    type: array
-                    items: { $ref: '#/components/schemas/Payment' }
-        '403': { description: Forbidden }
-
-  /api/v1/admin/orders/{id}/refunds:
-    get:
-      summary: List refunds for an order (Admin only)
-      security: [{ BearerAuth: [] }]
-      parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string, format: uuid }
-      responses:
-        '200':
-          description: Refunds
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  refunds:
-                    type: array
-                    items: { $ref: '#/components/schemas/Refund' }
-        '403': { description: Forbidden }
-    post:
-      summary: Issue a refund (Admin only)
-      description: |
-        Idempotency-Key is required. The amount is reserved under a row lock, so
-        concurrent partial refunds can never exceed the captured amount. A full
-        refund moves the order to REFUNDED; a partial refund leaves it PAID or
-        FULFILLING. Restocking is not automatic.
-      security: [{ BearerAuth: [] }]
-      parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string, format: uuid }
-        - in: header
-          name: Idempotency-Key
-          required: true
-          schema: { type: string }
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [amount_minor]
-              properties:
-                amount_minor: { type: integer, minimum: 1 }
-                reason: { type: string }
-      responses:
-        '201':
-          description: Refund created
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Refund' }
-        '200': { description: Idempotent replay of an existing refund }
-        '409': { description: Refund exceeds captured amount or order not refundable }
-        '422': { description: Provider does not support refunds }
-        '502': { description: Provider rejected the refund terminally }
-        '503': { description: Provider unavailable; refund recorded FAILED and retryable }
-
-  /api/v1/admin/reconciliation/runs:
-    get:
-      summary: List reconciler sweeps (Admin only)
-      security: [{ BearerAuth: [] }]
-      parameters:
-        - in: query
-          name: limit
-          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
-      responses:
-        '200':
-          description: Reconciliation runs
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  runs:
-                    type: array
-                    items: { $ref: '#/components/schemas/ReconciliationRun' }
-        '403': { description: Forbidden }
-
-  /api/v1/admin/orders/{id}/tax-invoice:
-    get:
-      summary: Get the sale invoice and credit notes for an order (Admin only)
-      security: [{ BearerAuth: [] }]
-      parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string, format: uuid }
-      responses:
-        '200':
-          description: Order tax invoice
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/OrderTaxInvoice' }
-        '403': { description: Forbidden }
-        '404': { description: 'TAX_INVOICE_NOT_FOUND' }
-
-  /api/v1/admin/orders/{id}/tax-invoice/retry:
-    post:
-      summary: Re-queue the sale invoice for an order (Admin only)
-      security: [{ BearerAuth: [] }]
-      parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string, format: uuid }
-      responses:
-        '202':
-          description: Retry accepted
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/TaxInvoice' }
-        '403': { description: Forbidden }
-        '404': { description: 'TAX_INVOICE_NOT_FOUND' }
-        '409': { description: 'TAX_INVOICE_ALREADY_ISSUED' }
-
-  /api/v1/admin/tax-invoices:
-    get:
-      summary: List tax invoices with keyset pagination (Admin only)
-      security: [{ BearerAuth: [] }]
-      parameters:
-        - in: query
-          name: status
-          schema: { type: string, enum: [PENDING, ISSUED, FAILED, PAUSED] }
-        - in: query
-          name: kind
-          schema: { type: string, enum: [SALE, CREDIT_NOTE] }
-        - in: query
-          name: cursor
-          schema: { type: string, format: date-time }
-        - in: query
-          name: limit
-          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
-      responses:
-        '200':
-          description: Invoice queue, newest first
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  invoices:
-                    type: array
-                    items: { $ref: '#/components/schemas/TaxInvoice' }
-                  next_cursor: { type: string, format: date-time }
-        '400': { description: Invalid status kind limit or cursor }
-        '403': { description: Forbidden }
-
-  /api/v1/admin/tax-invoices/{id}/retry:
-    post:
-      summary: Retry a specific sale invoice or credit note (Admin only)
-      security: [{ BearerAuth: [] }]
-      parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string, format: uuid }
-      responses:
-        '202':
-          description: Retry accepted or already queued
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/TaxInvoice' }
-        '403': { description: Forbidden }
-        '404': { description: 'TAX_INVOICE_NOT_FOUND' }
-        '409': { description: 'TAX_INVOICE_ALREADY_ISSUED or TAX_INVOICE_NOT_RETRYABLE' }
-
-  /api/v1/admin/analytics/sales:
-    get:
-      summary: Daily sales, tax, and refund metrics from marts (Admin only)
-      security: [{ BearerAuth: [] }]
-      parameters:
-        - in: query
-          name: range
-          schema: { type: string, enum: [1d, 7d, 30d, 90d], default: 7d }
-      responses:
-        '200':
-          description: Sales series, newest warehouse watermark
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/AnalyticsSalesResponse' }
-        '400': { description: 'ANALYTICS_RANGE_INVALID' }
-        '403': { description: Forbidden }
-        '503':
-          description: 'ANALYTICS_UNAVAILABLE (circuit open, timeout, or warehouse failure)'
-          headers:
-            Retry-After:
-              schema: { type: integer }
-
-  /api/v1/admin/analytics/customers/top:
-    get:
-      summary: Top customers by spend (Admin only)
-      security: [{ BearerAuth: [] }]
-      parameters:
-        - in: query
-          name: range
-          schema: { type: string, enum: [1d, 7d, 30d, 90d], default: 30d }
-        - in: query
-          name: limit
-          schema: { type: integer, minimum: 1, maximum: 50, default: 10 }
-      responses:
-        '200':
-          description: Top customers by pseudonymous user ID
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/AnalyticsTopCustomersResponse' }
-        '400': { description: 'ANALYTICS_RANGE_INVALID or ANALYTICS_LIMIT_INVALID' }
-        '403': { description: Forbidden }
-        '503': { description: 'ANALYTICS_UNAVAILABLE' }
-
-  /api/v1/admin/analytics/products/top:
-    get:
-      summary: Top products by units and gross (Admin only)
-      security: [{ BearerAuth: [] }]
-      parameters:
-        - in: query
-          name: range
-          schema: { type: string, enum: [1d, 7d, 30d, 90d], default: 30d }
-        - in: query
-          name: limit
-          schema: { type: integer, minimum: 1, maximum: 50, default: 10 }
-      responses:
-        '200':
-          description: Top products
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/AnalyticsTopProductsResponse' }
-        '400': { description: 'ANALYTICS_RANGE_INVALID or ANALYTICS_LIMIT_INVALID' }
-        '403': { description: Forbidden }
-        '503': { description: 'ANALYTICS_UNAVAILABLE' }
-
-  /api/v1/admin/users/{id}/export:
-    get:
-      summary: Export all personal data for a user (Admin only)
-      description: |
-        Returns profile, addresses, order headers and line snapshots, payment
-        references and amounts, refunds, and tax-invoice references. Never
-        returns password hashes, refresh tokens, webhook secrets, provider
-        payloads, raw event bodies, or audit rows. Cache-Control is no-store.
-      security: [{ BearerAuth: [] }]
-      parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string, format: uuid }
-      responses:
-        '200':
-          description: Full data-subject export
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/DataSubjectExport' }
-        '400': { description: 'INVALID_ID' }
-        '403': { description: Forbidden }
-        '404': { description: 'NOT_FOUND' }
-
-  /api/v1/admin/users/{id}/anonymise:
-    post:
-      summary: Erase direct identifiers for a user (Admin only)
-      description: |
-        Replaces the email with anon+<user-id>@invalid, name with Anonymised,
-        clears the phone, deactivates the account, rotates the password hash,
-        deletes addresses and pending credential tokens, and revokes refresh
-        tokens in one transaction. Orders, payments, refunds, and tax invoices
-        are retained for financial and statutory records. The audit row is
-        written in the same transaction and contains no PII.
-      security: [{ BearerAuth: [] }]
-      parameters:
-        - in: path
-          name: id
-          required: true
-          schema: { type: string, format: uuid }
-        - in: header
-          name: Idempotency-Key
-          required: false
-          schema: { type: string }
-          description: Retries with the same key return the stored response.
-      responses:
-        '200':
-          description: Anonymisation result
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/AnonymiseResponse' }
-        '400': { description: 'INVALID_ID' }
-        '403': { description: Forbidden }
-        '404': { description: 'NOT_FOUND' }
-
-  /api/v1/webhooks/{provider}:
-    post:
-      summary: Provider payment callback
-      description: |
-        Unauthenticated but verified by the provider adapter. Paystack uses an
-        HMAC-SHA512 signature over the raw body; the mock accepts unsigned JSON
-        for local tests. Daraja callbacks use the dedicated token paths below.
-        Deduplicated by provider event id. A success for an order that was
-        already cancelled or expired marks the payment ORPHANED and emits a
-        PaymentOrphaned event instead of silently dropping it.
-      parameters:
-        - in: path
-          name: provider
-          required: true
-          schema: { type: string, enum: [paystack, mock], example: paystack }
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [event_id, reference, status, amount_minor, currency]
-              properties:
-                event_id: { type: string }
-                reference: { type: string, description: Our provider_reference (or payment_id). }
-                status: { type: string, enum: [PENDING, SUCCEEDED, FAILED] }
-                amount_minor: { type: integer }
-                currency: { type: string }
-                transaction_id: { type: string }
-                failure_reason: { type: string }
-                simulate:
-                  type: string
-                  enum: [invalid_signature, amount_mismatch, currency_mismatch, unknown_status, ignored, rate_limited, server_error, timeout]
-                  description: Mock-only hook for tests.
-      responses:
-        '200': { description: Callback accepted or already processed }
-        '400': { description: Invalid signature or payload }
-        '404': { description: Unknown payment reference }
-        '409': { description: Amount or currency mismatch }
-
-  /api/v1/webhooks/daraja/{token}/stk:
-    post:
-      summary: Daraja STK callback
-      description: |
-        Requires the secret path token to match DARAJA_CALLBACK_PATH_TOKEN and
-        the source IP to be in DARAJA_ALLOWED_IPS. Confirms the
-        CheckoutRequestID and amount with STK Query before marking a payment
-        successful.
-      parameters:
-        - in: path
-          name: token
-          required: true
-          schema: { type: string }
-      responses:
-        '200': { description: Callback accepted }
-        '400': { description: Malformed callback }
-        '403': { description: Callback IP not allowed }
-        '404': { description: Unknown token or payment reference }
-
-  /api/v1/webhooks/daraja/{token}/reversal-result:
-    post:
-      summary: Daraja refund result callback
-      parameters:
-        - in: path
-          name: token
-          required: true
-          schema: { type: string }
-      responses:
-        '200': { description: Result accepted }
-        '403': { description: Callback IP not allowed }
-
-  /api/v1/webhooks/daraja/{token}/reversal-timeout:
-    post:
-      summary: Daraja refund timeout callback
-      parameters:
-        - in: path
-          name: token
-          required: true
-          schema: { type: string }
-      responses:
-        '200': { description: Timeout accepted }
-        '403': { description: Callback IP not allowed }
+                ResultParameter:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      Key: { type: string }
+                      Value:
+                        oneOf:
+                          - type: string
+                          - type: number
+                          - type: 'null'
