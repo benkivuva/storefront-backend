@@ -109,7 +109,25 @@ func (h *PaymentHandler) ListOrphaned(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"payments": resp})
 }
 
+// HandleWebhook serves the named-provider callback routes
+// (/webhooks/{provider} and the static /webhooks/mock alias). The provider
+// comes from the path; the alias has no path parameter and defaults to mock.
 func (h *PaymentHandler) HandleWebhook(w http.ResponseWriter, r *http.Request) {
+	provider := chi.URLParam(r, "provider")
+	if provider == "" {
+		provider = "mock"
+	}
+	h.handleWebhook(w, r, provider)
+}
+
+// HandleDarajaWebhook serves the token-authenticated Daraja callback routes.
+// Those routes carry {token}, not {provider}, so the adapter is selected
+// explicitly here instead of being inferred from a missing path parameter.
+func (h *PaymentHandler) HandleDarajaWebhook(w http.ResponseWriter, r *http.Request) {
+	h.handleWebhook(w, r, "mpesa_daraja")
+}
+
+func (h *PaymentHandler) handleWebhook(w http.ResponseWriter, r *http.Request, provider string) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		dto.WriteProblem(w, http.StatusBadRequest, "INVALID_BODY", "could not read body")
@@ -123,10 +141,6 @@ func (h *PaymentHandler) HandleWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	provider := chi.URLParam(r, "provider")
-	if provider == "" {
-		provider = "mock"
-	}
 	// Daraja authenticates the callback with a secret path segment rather than
 	// a signature. Promote it to a header so the adapter sees one shape.
 	if token := chi.URLParam(r, "token"); token != "" {

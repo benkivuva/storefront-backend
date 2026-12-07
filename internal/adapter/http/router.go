@@ -162,9 +162,9 @@ func NewPublicRouter(cfg RouterConfig) chi.Router {
 		// exactly like /paystack but names the mock adapter explicitly.
 		r.Post("/mock", cfg.PaymentHandler.HandleWebhook)
 		r.Post("/{provider}", cfg.PaymentHandler.HandleWebhook)
-		r.Post("/daraja/{token}/stk", cfg.PaymentHandler.HandleWebhook)
-		r.Post("/daraja/{token}/reversal-result", cfg.PaymentHandler.HandleWebhook)
-		r.Post("/daraja/{token}/reversal-timeout", cfg.PaymentHandler.HandleWebhook)
+		r.Post("/daraja/{token}/stk", cfg.PaymentHandler.HandleDarajaWebhook)
+		r.Post("/daraja/{token}/reversal-result", cfg.PaymentHandler.HandleDarajaWebhook)
+		r.Post("/daraja/{token}/reversal-timeout", cfg.PaymentHandler.HandleDarajaWebhook)
 	})
 
 	r.Route("/api/v1/products", func(r chi.Router) {
