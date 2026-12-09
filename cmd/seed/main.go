@@ -28,14 +28,21 @@ func main() {
 }
 
 func run() error {
-	filePath := flag.String("file", "", "Path to the catalog CSV file (required unless -demo-only)")
+	filePath := flag.String("file", "", "Path to the catalog CSV file (required unless -generate or -demo-only is set)")
+	generateCount := flag.Int("generate", 0, "Generate N varied products instead of reading -file (e.g. -generate=120)")
 	dbURL := flag.String("db", os.Getenv("DATABASE_URL"), "Database URL")
 	demoOnly := flag.Bool("demo-only", false, "Seed only the frontend demo user, cart, and orders")
 	noDemo := flag.Bool("no-demo", false, "Skip the frontend demo user, cart, and orders")
 	flag.Parse()
 
-	if *filePath == "" && !*demoOnly {
-		return fmt.Errorf("-file is required unless -demo-only is set")
+	if *generateCount < 0 {
+		return fmt.Errorf("-generate must be zero or greater")
+	}
+	if *filePath != "" && *generateCount > 0 {
+		return fmt.Errorf("-file and -generate are mutually exclusive")
+	}
+	if *filePath == "" && *generateCount == 0 && !*demoOnly {
+		return fmt.Errorf("-file or -generate is required unless -demo-only is set")
 	}
 	if *dbURL == "" {
 		return fmt.Errorf("DATABASE_URL is required")
@@ -61,7 +68,16 @@ func run() error {
 			return err
 		}
 	} else {
-		demoProducts, err = seedCatalog(ctx, pool, gen, clk, *filePath)
+		var products []seedProduct
+		if *generateCount > 0 {
+			products = generateCatalog(*generateCount)
+		} else {
+			products, err = readCatalogCSV(*filePath)
+			if err != nil {
+				return err
+			}
+		}
+		demoProducts, err = seedProducts(ctx, pool, gen, clk, products)
 		if err != nil {
 			return err
 		}
@@ -75,15 +91,77 @@ func run() error {
 	return nil
 }
 
-// seedCatalog loads the CSV catalog and returns the products the demo fixture
-// can reference.
-func seedCatalog(ctx context.Context, pool *pgxpool.Pool, gen domain.IDGenerator, clk clock.System, filePath string) ([]demoProduct, error) {
+// seedProduct is one catalog row shared by the CSV importer and the generator.
+type seedProduct struct {
+	SKU          string
+	Name         string
+	Description  string
+	CategorySlug string
+	CategoryName string
+	PriceMinor   int64
+	TaxClass     domain.TaxClass
+	Stock        int
+}
+
+// readCatalogCSV parses a catalog file with the columns:
+// sku,name,category,price_minor,tax_class,stock
+func readCatalogCSV(filePath string) ([]seedProduct, error) {
 	f, err := os.Open(filePath)
 	if err != nil {
 		return nil, fmt.Errorf("open csv: %w", err)
 	}
 	defer func() { _ = f.Close() }()
 
+	r := csv.NewReader(f)
+	// Skip header
+	if _, err := r.Read(); err != nil {
+		return nil, fmt.Errorf("read header: %w", err)
+	}
+
+	var out []seedProduct
+	for {
+		record, err := r.Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read csv: %w", err)
+		}
+		if len(record) < 6 {
+			return nil, fmt.Errorf("read csv: expected 6 columns, got %d", len(record))
+		}
+
+		catSlug := strings.TrimSpace(record[2])
+		catName := catSlug
+		if catName != "" {
+			catName = strings.ToUpper(catName[:1]) + catName[1:]
+		}
+		priceMinor, err := strconv.ParseInt(strings.TrimSpace(record[3]), 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("read csv: invalid price for %q: %w", record[0], err)
+		}
+		stock, err := strconv.Atoi(strings.TrimSpace(record[5]))
+		if err != nil {
+			return nil, fmt.Errorf("read csv: invalid stock for %q: %w", record[0], err)
+		}
+
+		out = append(out, seedProduct{
+			SKU:          strings.TrimSpace(record[0]),
+			Name:         strings.TrimSpace(record[1]),
+			Description:  "",
+			CategorySlug: catSlug,
+			CategoryName: catName,
+			PriceMinor:   priceMinor,
+			TaxClass:     domain.TaxClass(strings.TrimSpace(record[4])),
+			Stock:        stock,
+		})
+	}
+	return out, nil
+}
+
+// seedProducts inserts catalog rows and their opening inventory balances, then
+// returns the products the demo fixture can reference.
+func seedProducts(ctx context.Context, pool *pgxpool.Pool, gen domain.IDGenerator, clk clock.System, products []seedProduct) ([]demoProduct, error) {
 	catRepo := postgres.NewCategoryRepo(pool)
 	prodRepo := postgres.NewProductRepo(pool)
 	invRepo := postgres.NewInventoryRepo(pool)
@@ -98,35 +176,24 @@ func seedCatalog(ctx context.Context, pool *pgxpool.Pool, gen domain.IDGenerator
 		catMap[c.Slug()] = c.ID()
 	}
 
-	// 2. Parse CSV
-	r := csv.NewReader(f)
-	// Skip header
-	if _, err := r.Read(); err != nil {
-		return nil, fmt.Errorf("read header: %w", err)
-	}
-
 	successCount := 0
 	var demoProducts []demoProduct
-	for {
-		record, err := r.Read()
-		if err == io.EOF {
-			break
+	for _, row := range products {
+		sku := strings.TrimSpace(row.SKU)
+		name := strings.TrimSpace(row.Name)
+		catSlug := strings.TrimSpace(row.CategorySlug)
+		if catSlug == "" {
+			return nil, fmt.Errorf("sku %q: category is required", sku)
 		}
-		if err != nil {
-			return nil, fmt.Errorf("read csv: %w", err)
+		catName := strings.TrimSpace(row.CategoryName)
+		if catName == "" {
+			catName = strings.ToUpper(catSlug[:1]) + catSlug[1:]
 		}
-
-		sku := strings.TrimSpace(record[0])
-		name := strings.TrimSpace(record[1])
-		catSlug := strings.TrimSpace(record[2])
-		priceMinor, _ := strconv.ParseInt(record[3], 10, 64)
-		taxClass := domain.TaxClass(record[4])
-		stock, _ := strconv.Atoi(record[5])
 
 		// Find or create category
 		catID, ok := catMap[catSlug]
 		if !ok {
-			newCat, err := domain.NewCategory(gen.NewID(), domain.ID{}, catSlug, strings.ToUpper(catSlug[:1])+catSlug[1:])
+			newCat, err := domain.NewCategory(gen.NewID(), domain.ID{}, catSlug, catName)
 			if err != nil {
 				return nil, fmt.Errorf("invalid category %q: %w", catSlug, err)
 			}
@@ -138,12 +205,12 @@ func seedCatalog(ctx context.Context, pool *pgxpool.Pool, gen domain.IDGenerator
 		}
 
 		// Create Product
-		price, err := domain.New(priceMinor, domain.KES)
+		price, err := domain.New(row.PriceMinor, domain.KES)
 		if err != nil {
 			return nil, fmt.Errorf("sku %q invalid price: %w", sku, err)
 		}
 
-		p, err := domain.NewProduct(gen.NewID(), sku, name, "", catID, price, taxClass, "", clk.Now())
+		p, err := domain.NewProduct(gen.NewID(), sku, name, row.Description, catID, price, row.TaxClass, "", clk.Now())
 		if err != nil {
 			return nil, fmt.Errorf("sku %q invalid product: %w", sku, err)
 		}
@@ -165,8 +232,8 @@ func seedCatalog(ctx context.Context, pool *pgxpool.Pool, gen domain.IDGenerator
 		}
 
 		// Record ledger entry for initial stock
-		if stock > 0 {
-			movement, err := domain.NewStockMovement(gen.NewID(), p.ID(), stock, domain.ReasonSeed, domain.ID{}, domain.ID{}, clk.Now())
+		if row.Stock > 0 {
+			movement, err := domain.NewStockMovement(gen.NewID(), p.ID(), row.Stock, domain.ReasonSeed, domain.ID{}, domain.ID{}, clk.Now())
 			if err != nil {
 				return nil, fmt.Errorf("sku %q invalid movement: %w", sku, err)
 			}
@@ -179,8 +246,8 @@ func seedCatalog(ctx context.Context, pool *pgxpool.Pool, gen domain.IDGenerator
 			ID:         p.ID(),
 			SKU:        sku,
 			Name:       name,
-			PriceMinor: priceMinor,
-			TaxClass:   taxClass,
+			PriceMinor: row.PriceMinor,
+			TaxClass:   row.TaxClass,
 		})
 		successCount++
 	}
@@ -188,7 +255,7 @@ func seedCatalog(ctx context.Context, pool *pgxpool.Pool, gen domain.IDGenerator
 	fmt.Printf("Successfully seeded %d products.\n", successCount)
 
 	// Keep the demo fixture deterministic: -demo-only selects products by SKU,
-	// so the CSV path must present them in the same order.
+	// so the catalog path must present them in the same order.
 	sort.Slice(demoProducts, func(i, j int) bool { return demoProducts[i].SKU < demoProducts[j].SKU })
 	return demoProducts, nil
 }

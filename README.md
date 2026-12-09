@@ -641,6 +641,23 @@ scripts/local-stack.sh cleanup
 scripts/local-stack.sh replay <from-rfc3339> <to-rfc3339>
 ```
 
+### Larger catalog for pagination and search
+
+Generate a deterministic 120-product catalog with eight categories and varied
+names, descriptions, prices, and stock levels:
+
+```bash
+make seed-large
+# override the product count
+make seed-large SEED_GENERATE=250
+# or run the seeder directly
+go run ./cmd/seed -generate=120 -no-demo
+```
+
+The generated SKUs are stable (`GEN-*`), so run this against a fresh catalog or
+reset the stack before re-seeding. The existing `testdata/catalog.csv` remains
+the default for `make seed`.
+
 ### Documentation URLs
 
 - ReDoc: `http://localhost:9090/api/v1/docs`

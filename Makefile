@@ -1,5 +1,5 @@
 .RECIPEPREFIX = >
-.PHONY: test vet lint tidy fmt up down logs demo mock frontend smoke seed
+.PHONY: test vet lint tidy fmt up down logs demo mock frontend smoke seed seed-large
 
 test:
 > go test -race -cover ./...
@@ -40,6 +40,13 @@ smoke:
 seed:
 > DATABASE_URL=$${DATABASE_URL:-postgres://storefront:storefront@localhost:5432/storefront?sslmode=disable} \
 >   go run ./cmd/seed -file testdata/catalog.csv
+
+# Generate a larger catalog (8 categories, varied names/prices/stock) for
+# exercising pagination, sorting, filtering, and search in the frontend.
+SEED_GENERATE ?= 120
+seed-large:
+> DATABASE_URL=$${DATABASE_URL:-postgres://storefront:storefront@localhost:5432/storefront?sslmode=disable} \
+>   go run ./cmd/seed -generate=$(SEED_GENERATE)
 
 MIGRATION_DATABASE_URL ?= postgres://storefront:storefront@localhost:5432/storefront?sslmode=disable
 
