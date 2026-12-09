@@ -106,7 +106,7 @@ func (r *ProductRepo) List(ctx context.Context, f domain.ListFilters, limit int,
 		argCount++
 	}
 	if f.Query != "" {
-		query += fmt.Sprintf(" AND to_tsvector('simple', name || ' ' || coalesce(description, '')) @@ plainto_tsquery('simple', $%d)", argCount)
+		query += fmt.Sprintf(" AND (name ILIKE '%%' || $%d || '%%' OR COALESCE(description, '') ILIKE '%%' || $%d || '%%')", argCount, argCount)
 		args = append(args, f.Query)
 		argCount++
 	}

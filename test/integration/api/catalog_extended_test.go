@@ -88,6 +88,13 @@ func TestHTTP_Catalog_Extended(t *testing.T) {
 		t.Errorf("search q=Blue failed, got %d results", len(searchRes.Products))
 	}
 
+	// Partial-word search should still match (q=Blu -> "Blue Widget").
+	_, body = publicD.do("GET", "/api/v1/products?q=Blu", "", "", "", uniqueXFF(t))
+	_ = json.Unmarshal(body, &searchRes)
+	if len(searchRes.Products) != 1 || searchRes.Products[0].SKU != sku {
+		t.Errorf("partial search q=Blu failed, got %d results", len(searchRes.Products))
+	}
+
 	// Search by MinPrice (min_price=20000) - should NOT find the 15000 product
 	_, body = publicD.do("GET", "/api/v1/products?min_price=20000", "", "", "", uniqueXFF(t))
 	_ = json.Unmarshal(body, &searchRes)
